@@ -21,7 +21,7 @@
 
 import type { CommandContext, CommandSpec } from "../cli.ts";
 import type { AgentEntry, Config } from "../config/schema.ts";
-import { loadConfig, mcpConfigPath } from "../config/store.ts";
+import { loadConfig, mcpConfigPath, suppliedConnectors } from "../config/store.ts";
 import { configPath } from "../config/paths.ts";
 import { runAttached, type AttachedEnding, type AttachedRequest } from "../run/execute.ts";
 import { diskInFlight, processAlive, runningPid, type InFlightRecord, type InFlightStore } from "../run/inflight.ts";
@@ -171,6 +171,7 @@ export async function prepareResume(deps: ResumeSessionDeps, target: ResumeTarge
     session: { kind: "resume", id: claim },
     agent,
     mcpConfigPath: mcpConfigPath(agent),
+    connectors: await suppliedConnectors(mcpConfigPath(agent), ready.spec, entry, deps.readMcpFile),
     cwd: target.cwd,
     harnessCredential: ready.harnessCredential,
     connectionKeyVariable: entry.env.connectionKey,

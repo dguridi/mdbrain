@@ -29,18 +29,21 @@
 // before said in the one direction it had never had to be said in.
 
 import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import type { CommandContext, CommandSpec } from "../cli.ts";
 import { askForCount, askToStart, AuthError, claimWork, listAgents, listWorkspaceNames, signalBrains } from "../auth/api.ts";
 import { signInAgainMessage } from "../auth/session.ts";
-import { durationMs, POLL_MS, type AgentEntry, type Config, type HarnessId } from "../config/schema.ts";
-import { loadConfig, writeMcpConfig } from "../config/store.ts";
+import { connectorNames, durationMs, POLL_MS, type AgentEntry, type Config, type HarnessId } from "../config/schema.ts";
+import { loadConfig, readMcpText, suppliedConnectors, writeMcpConfig } from "../config/store.ts";
 import { configPath, currentEnv } from "../config/paths.ts";
 import { keyStorageLine, openConnectionKeyStore, type ConnectionKeyStore } from "../config/secrets.ts";
-import { holdConnectionKeys, type HeldKey } from "../run/connection-keys.ts";
+import { holdConnectionKeys, type HeldKey, type HeldKeys } from "../run/connection-keys.ts";
 import { readWork, type WorkUnit } from "../work/instruction.ts";
 import {
   answerPollNow,
   CLAIM_LIMIT,
+  connectorHoldReason,
+  connectorUncheckedReason,
   NO_LIMIT_NOTE_MS,
   noLimitNote,
   placeWork,
@@ -52,8 +55,8 @@ import {
   type RosterView,
   type Startup,
 } from "../run/loop.ts";
-import { credentialsCollide, harnessFor } from "../run/harness.ts";
-import { runSession, type Stopper, type StopRegistry } from "../run/execute.ts";
+import { credentialsCollide, harnessFor, unconnected } from "../run/harness.ts";
+import { checkServers, runSession, type Stopper, type StopRegistry } from "../run/execute.ts";
 import { diskInFlight, processAlive, type InFlightRecord, type InFlightStore } from "../run/inflight.ts";
 import { leftBehindNote } from "../resume/rows.ts";
 import { prepareResume, resumeSessionDefaults, type PreparedResume, type ResumeTarget } from "./resume.ts";
@@ -206,6 +209,21 @@ export interface RunDeps {
    * that file to be written under the person's real configuration.
    */
   writeMcpFile: typeof writeMcpConfig;
+  /**
+   * Starts a session only to learn which of its servers connected, and stops it.
+   *
+   * An edge because it spawns the harness: a test of which agents a failed
+   * connector holds should not need a harness, an account or a connector.
+   */
+  checkServers: typeof checkServers;
+  /**
+   * An agent's MCP file as text, or null when it cannot be read — read when a
+   * session starts, for the connectors the file holds at that moment. An edge
+   * because it is a read of the config root, like the write beside it.
+   */
+  readMcpFile: (path: string) => Promise<string | null>;
+  /** A fresh id for a session that is not a unit of work, which a connector check is. */
+  newSessionId: () => string;
   /** Starts one harness session and answers what it left behind. */
   startSession: typeof runSession;
   /** Appends one row to the run log. */
@@ -357,6 +375,9 @@ const defaultDeps: RunDeps = {
   claim: claimWork,
   askToStart,
   writeMcpFile: writeMcpConfig,
+  checkServers,
+  readMcpFile: readMcpText,
+  newSessionId: randomUUID,
   startSession: runSession,
   recordRun: appendRun,
   recoverUsage: (harness, claim, from, to) => harnessFor(harness).recoverUsage?.(claim, from, to, currentEnv()) ?? Promise.resolve(null),
@@ -469,7 +490,8 @@ export async function runRun(deps: RunDeps, context: CommandContext): Promise<nu
     err(`Could not read the roster: ${redactSecrets((cause as Error).message)}. Starting anyway; a configured name that no longer exists will simply receive no work.`);
   }
 
-  const { startup, mcpFiles } = await writeMcpFiles(deps, config, planStartup(config, deps.env, deps.directoryExists, roster));
+  const written = await writeMcpFiles(deps, config, planStartup(config, deps.env, deps.directoryExists, roster));
+  const { mcpFiles } = written;
 
   let keyStore: ConnectionKeyStore;
   try {
@@ -495,8 +517,13 @@ export async function runRun(deps: RunDeps, context: CommandContext): Promise<nu
   // with the read itself.
   const keys = await holdConnectionKeys(
     keyStore,
-    startup.asking.map((agent) => config.agents[agent].id),
+    written.startup.asking.map((agent) => config.agents[agent].id),
   );
+
+  // After the keys, because a check starts the harness with the agent's whole
+  // identity and the key is part of that; before anything is drawn or claimed,
+  // because an agent it holds must never be asked for.
+  const startup = await checkConnectors(deps, config, written.startup, mcpFiles, keys);
 
   // **Read before anything is drawn, and read once.** The records serve both the
   // start-up note and which restored runs offer `r`, and the log is what those
@@ -2077,13 +2104,105 @@ async function writeMcpFiles(
   for (const agent of planned.asking) {
     const entry = config.agents[agent];
     try {
-      mcpFiles.set(agent, await deps.writeMcpFile(agent, entry.env.connectionKey, harnessFor(entry.harness)));
+      mcpFiles.set(agent, await deps.writeMcpFile(agent, entry, harnessFor(entry.harness)));
       asking.push(agent);
     } catch (cause) {
       held.push({ agent, reason: `its MCP file could not be written: ${(cause as Error).message}` });
     }
   }
   return { startup: { ...planned, asking, held }, mcpFiles };
+}
+
+/**
+ * Ask the harness, once for each agent that has connectors and will be asked
+ * for, whether those connectors connect — and hold the agents whose do not.
+ *
+ * **Why it is asked at all.** A connector reaches a session through an entry
+ * type Claude Code's public documentation does not describe, so an update of
+ * the harness can stop it working with no warning; and a connector's sign-in
+ * can lapse on the account. Either way the session would still start, be handed
+ * an instruction that assumes the connector, spend real money and report that
+ * it could not. Asked here, before a claim, the same fact costs a process.
+ *
+ * **Only agents with connectors, and only ones this run asks for.** A machine
+ * with no connectors starts no harness before its first poll, so this costs
+ * nothing where it has nothing to find; an identity-only agent is not this
+ * command's, and a held one will never run.
+ *
+ * **At start-up and not again.** A connector that lapses while the run is going
+ * is not seen until the next start: the unattended session prints one result
+ * object, which carries no server list.
+ *
+ * The checks run side by side, since each is a second or two of somebody
+ * else's connection time and they share nothing.
+ *
+ * **A check that fails is asked again before it holds anybody**, after each
+ * pause in {@link CONNECTOR_RECHECK_MS}. A hold lasts the life of the process,
+ * and a runner started by a service manager can come up a few seconds before
+ * the network does; one miss in that window should not cost an agent its work
+ * until somebody restarts the runner. A connector still failing after the last
+ * pause holds its agent, and an outage longer than that needs the restart.
+ *
+ * @returns the plan, with every agent whose connectors did not connect, or
+ *   could not be checked, moved from asking to held
+ */
+/** How long to wait before each further try of a connector check that failed. */
+export const CONNECTOR_RECHECK_MS = [3_000, 10_000] as const;
+
+async function checkConnectors(
+  deps: RunDeps,
+  config: Config,
+  planned: Startup,
+  mcpFiles: ReadonlyMap<string, string>,
+  keys: HeldKeys,
+): Promise<Startup> {
+  const verdicts = await Promise.all(
+    planned.asking.map(async (agent): Promise<string | null> => {
+      const entry = config.agents[agent];
+      const connectors = connectorNames(entry);
+      const mcpFile = mcpFiles.get(agent);
+      if (connectors.length === 0 || mcpFile === undefined) return null;
+      const spec = harnessFor(entry.harness);
+      const heldKey = keys.held(entry.id);
+      const once = async (): Promise<string | null> => {
+        const check = await deps.checkServers({ spawnable: checkSpawn(), cwd: entry.cwd, read: spec.readServerStates }, { isWindows: deps.isWindows });
+        if (check.kind === "unanswered") return connectorUncheckedReason(connectors, check.reason);
+        const missing = unconnected(connectors, check.states);
+        return missing.length === 0 ? null : connectorHoldReason(missing);
+      };
+      const checkSpawn = () => spec.buildConnectorCheck({
+        session: { kind: "new", id: deps.newSessionId() },
+        agent,
+        mcpConfigPath: mcpFile,
+        connectors,
+        cwd: entry.cwd,
+        // The schema refuses connectors on an agent that pays with a key, so
+        // this is always the machine's own account.
+        harnessCredential: null,
+        connectionKeyVariable: entry.env.connectionKey,
+        // A missing key is the unit's own outcome when one arrives, as it is
+        // without connectors. The check reads only how the connectors stand,
+        // which the brain's server failing to sign in does not change.
+        connectionKey: heldKey.kind === "key" ? heldKey.key : "",
+        parentEnv: deps.env,
+      });
+      let reason = await once();
+      for (const pause of CONNECTOR_RECHECK_MS) {
+        if (reason === null) break;
+        await deps.sleep(pause, { stopped: false, wake: null });
+        reason = await once();
+      }
+      return reason;
+    }),
+  );
+  const asking: string[] = [];
+  const held = [...planned.held];
+  planned.asking.forEach((agent, index) => {
+    const reason = verdicts[index];
+    if (reason === null) asking.push(agent);
+    else held.push({ agent, reason });
+  });
+  return { ...planned, asking, held };
 }
 
 /**
@@ -2167,6 +2286,10 @@ async function oneSession(
     session: { kind: "new", id: unit.instruction.claim },
     agent,
     mcpConfigPath: mcpFile,
+    // Off the file and not off the entry this process read at start-up: a
+    // `configure` saved since may have rewritten the file, and the grant has to
+    // name the servers the session will actually be handed.
+    connectors: await suppliedConnectors(mcpFile, spec, entry, deps.readMcpFile),
     cwd: entry.cwd,
     limits: entry.limits,
     harnessCredential,

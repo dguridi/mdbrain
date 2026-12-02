@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MCP_SERVER_NAME, MCP_URL } from "../src/auth/project.ts";
-import { mcpConfigPath, writeMcpConfig } from "../src/config/store.ts";
+import { mcpConfigPath, suppliedConnectors, writeMcpConfig } from "../src/config/store.ts";
 import {
   POLL_NOW_MIN_GAP_MS,
   answerPollNow,
@@ -17,7 +17,8 @@ import {
   tickPlan,
   type PollNowState,
 } from "../src/run/loop.ts";
-import { childEnvironment, claudeHarness, harnessFor, type Invocation } from "../src/run/harness.ts";
+import { childEnvironment, claudeHarness, harnessFor, unconnected, type Invocation } from "../src/run/harness.ts";
+import { checkServers } from "../src/run/execute.ts";
 import {
   MAY_HAVE_CHANGED_FILES,
   OUTCOME_KINDS,
@@ -155,6 +156,8 @@ const invocation = (over: Partial<Invocation> = {}): Invocation => ({
   session: { kind: "new", id: "3f2a0000-0000-4000-8000-000000000000" },
   agent: "dev-bot-mdden",
   mcpConfigPath: "/cfg/mcp/dev-bot-mdden.json",
+
+  connectors: [],
   cwd,
   limits: {},
   harnessCredential: "sk-live",
@@ -903,6 +906,15 @@ async function drive(over: Partial<import("../src/commands/run.ts").RunDeps> = {
     claim: async () => ({ work: [unit()], refused: [] }),
     askToStart: async () => ({ status: 200, said: "", minimum: null, sent: "0.1.0" }),
     writeMcpFile: async (agent) => mcpConfigPath(agent),
+
+    checkServers: async () => {
+
+      throw new Error("no connector check was expected");
+
+    },
+
+    readMcpFile: async () => null,
+    newSessionId: () => "c0c0c0c0-0000-4000-8000-000000000000",
     startSession: async (request) => {
       spawned.push(request.spawnable);
       return { stdout: good(), stderr: "", exitCode: 0, timedOut: false, stoppedBy: null, windows: false, signal: null, spawnProblem: null };
@@ -6305,4 +6317,384 @@ describe("177: no limits unless asked for", () => {
     const out = await sessionOf(3.5, { wallClock: "4h" });
     expect(out.join("\n")).not.toContain("with no time limit set");
   }, 30_000);
+});
+
+describe("connectors: what a session is started with", () => {
+  const DRIVE = { id: "mcpsrv_01DriveExample", url: "https://drivemcp.googleapis.com/mcp/v1" };
+  const MAIL = { id: "mcpsrv_01MailExample", url: "https://gmailmcp.googleapis.com/mcp/v1" };
+  const VARIABLE = "MDBRAIN_KEY_DEV_BOT_MDDEN";
+  /** The names an argv grants: everything after `--allowedTools`, up to the next flag. */
+  const granted = (args: string[]): string[] => {
+    const from = args.indexOf("--allowedTools") + 1;
+    const to = args.findIndex((arg, i) => i >= from && arg.startsWith("--"));
+    return args.slice(from, to === -1 ? args.length : to);
+  };
+  const serversOf = (text: string) => (JSON.parse(text) as { mcpServers: Record<string, Record<string, unknown>> }).mcpServers;
+
+  it("471-S7: the file names each connector as a claudeai-proxy entry beside the brain's server", () => {
+    const servers = serversOf(claudeHarness.mcpConfigText(VARIABLE, { gdrive: DRIVE, gmail: MAIL }));
+    expect(Object.keys(servers)).toEqual([MCP_SERVER_NAME, "gdrive", "gmail"]);
+    expect(servers.gdrive).toEqual({ type: "claudeai-proxy", url: DRIVE.url, id: DRIVE.id });
+    expect(servers.gmail).toEqual({ type: "claudeai-proxy", url: MAIL.url, id: MAIL.id });
+    expect(servers[MCP_SERVER_NAME]).toEqual({ type: "http", url: MCP_URL, headers: { Authorization: `Bearer \${${VARIABLE}}` } });
+  });
+
+  it("471-S8: with no connectors the file holds the brain's server alone, byte for byte", () => {
+    const before = [
+      "{",
+      '  "mcpServers": {',
+      '    "markdownbrain": {',
+      '      "type": "http",',
+      '      "url": "https://mcp.markdownbrain.ai/mcp",',
+      '      "headers": {',
+      '        "Authorization": "Bearer ${MDBRAIN_KEY_DEV_BOT_MDDEN}"',
+      "      }",
+      "    }",
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+    expect(claudeHarness.mcpConfigText(VARIABLE)).toBe(before);
+    expect(claudeHarness.mcpConfigText(VARIABLE, {})).toBe(before);
+    expect(claudeHarness.mcpConfigText(VARIABLE, undefined)).toBe(before);
+  });
+
+  it("471-S9: the names granted are exactly the servers the file supplies, the brain's first", () => {
+    for (const connectors of [{}, { gdrive: DRIVE }, { gdrive: DRIVE, gmail: MAIL }, { zeta: DRIVE, alpha: MAIL }]) {
+      const supplied = Object.keys(serversOf(claudeHarness.mcpConfigText(VARIABLE, connectors)));
+      const args = claudeHarness.identityArgs(invocation({ connectors: Object.keys(connectors) }));
+      expect(granted(args)).toEqual(supplied.map((name) => `mcp__${name}`));
+      expect(granted(args)[0]).toBe(`mcp__${MCP_SERVER_NAME}`);
+    }
+    // No connector can stand in for the brain's server, in the file or the grant.
+    expect(serversOf(claudeHarness.mcpConfigText(VARIABLE, { [MCP_SERVER_NAME]: DRIVE }))[MCP_SERVER_NAME].type).toBe("http");
+    expect(granted(claudeHarness.identityArgs(invocation({ connectors: [MCP_SERVER_NAME] })))).toEqual([`mcp__${MCP_SERVER_NAME}`]);
+  });
+
+  it("471-S10: strict is in what identityArgs answers, whatever connectors the agent has", () => {
+    for (const connectors of [[], ["gdrive"], ["gdrive", "gmail"]]) {
+      const identity = invocation({ connectors });
+      expect(claudeHarness.identityArgs(identity)).toContain("--strict-mcp-config");
+      expect(claudeHarness.build(identity).args).toContain("--strict-mcp-config");
+      expect(claudeHarness.buildInteractive(identity).args).toContain("--strict-mcp-config");
+      expect(claudeHarness.buildConnectorCheck(identity).args).toContain("--strict-mcp-config");
+    }
+  });
+
+  it("471-S11: an attended session and an unattended one carry the same file and the same grant", () => {
+    const identity = invocation({ connectors: ["gdrive"] });
+    const unattended = claudeHarness.build(identity).args;
+    const attended = claudeHarness.buildInteractive(identity).args;
+    const fileOf = (args: string[]) => args[args.indexOf("--mcp-config") + 1];
+    expect(fileOf(attended)).toBe(fileOf(unattended));
+    expect(granted(attended)).toEqual([`mcp__${MCP_SERVER_NAME}`, "mcp__gdrive"]);
+    expect(granted(unattended)).toEqual(granted(attended));
+    // A resumed session is attended too, and is granted the same.
+    expect(granted(claudeHarness.buildInteractive({ ...identity, session: { kind: "resume", id: "c1f0" } }).args)).toEqual(granted(attended));
+  });
+
+  it("471-S13: a refused connector tool names its server, and is not reported as the brain's", () => {
+    const denied = (denials: unknown) => readOutcome(ending({ exitCode: 0, stdout: good({ permission_denials: denials }) }));
+    const connector = denied([{ tool_name: "mcp__gdrive__create_file" }]);
+    expect(connector.kind).toBe("failed");
+    expect(connector.message).toContain("its connector gdrive");
+    expect(connector.message).toContain("mcp__gdrive__create_file");
+    expect(connector.message).toContain("not a fault in the connection to the brain");
+    expect(connector.message).not.toContain("refused the workspace tools");
+    // Nothing about the connection key: a connector is reached through the login.
+    expect(connector.workspaceToolsRefused).toBe(false);
+
+    const both = denied([{ tool_name: "mcp__gdrive__create_file" }, { tool_name: "mcp__markdownbrain__read_file" }]);
+    expect(both.message).toContain("the workspace and of its connector gdrive");
+    expect(both.workspaceToolsRefused).toBe(true);
+
+    // The brain's own refusal keeps the sentence that points at the workspace.
+    const workspace = denied([{ tool_name: "mcp__markdownbrain__read_file" }]);
+    expect(workspace.message).toContain("refused the workspace tools the runner handed it");
+    expect(workspace.workspaceToolsRefused).toBe(true);
+  });
+});
+
+describe("connectors: the start-up check", () => {
+  const DRIVE = { id: "mcpsrv_01DriveExample", url: "https://drivemcp.googleapis.com/mcp/v1" };
+  const account = { harness: null, connectionKey: "MDBRAIN_KEY_DEV_BOT_MDDEN" };
+  const withDrive = (over: Record<string, unknown> = {}) => entry({ env: account, connectors: { gdrive: DRIVE }, ...over });
+  const states = (servers: Record<string, boolean>) => async (_request: import("../src/run/execute.ts").ServerCheckRequest) => ({ kind: "states" as const, states: new Map(Object.entries(servers)) });
+  const twoInRoster = async () => [
+    { id: "agent-1", org_id: "o", display_name: "dev-bot-mdden", status: "active", bot_user_id: "u-agent-1" },
+    { id: "agent-2", org_id: "o", display_name: "spec-warden", status: "active", bot_user_id: "u-agent-2" },
+  ];
+
+  it("471-S12: a connector added to config.json by hand is in the agent's MCP file once run has started", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mdbrain-connector-"));
+    try {
+      const at = { platform: process.platform, home: dir, env: { MDBRAIN_CONFIG_DIR: dir } };
+      const path = mcpConfigPath("dev-bot-mdden", at);
+      mkdirSync(dirname(path), { recursive: true });
+      // What `configure` wrote before the hand edit: the brain's server alone.
+      writeFileSync(path, claudeHarness.mcpConfigText("MDBRAIN_KEY_DEV_BOT_MDDEN"));
+      let found: string | null = null;
+      let grant: string[] = [];
+      const ran = await drive({
+        loadConfiguration: async () => ({ kind: "config", config: config({ "dev-bot-mdden": withDrive() }) }),
+        writeMcpFile: (agent, agentEntry, harness) => writeMcpConfig(agent, agentEntry, harness, at),
+        checkServers: states({ markdownbrain: true, gdrive: true }),
+        startSession: async (request) => {
+          const args = request.spawnable.args;
+          found = readFileSync(args[args.indexOf("--mcp-config") + 1], "utf8");
+          grant = args.slice(args.indexOf("--allowedTools") + 1, args.indexOf("--permission-mode"));
+          return { stdout: good(), stderr: "", exitCode: 0, timedOut: false, stoppedBy: null, windows: false, signal: null, spawnProblem: null };
+        },
+      });
+      expect(ran.rows[0]).toMatchObject({ outcome: "done" });
+      expect(found).toBe(claudeHarness.mcpConfigText("MDBRAIN_KEY_DEV_BOT_MDDEN", { gdrive: DRIVE }));
+      expect(grant).toEqual(["mcp__markdownbrain", "mcp__gdrive"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("471-S14: an agent whose connector connected is asked for work", async () => {
+    const checkServers = vi.fn(states({ markdownbrain: true, gdrive: true }));
+    const claim = vi.fn(async (_token: string, _agents: string[]) => ({ work: [unit()], refused: [] }));
+    const ran = await drive({
+      loadConfiguration: async () => ({ kind: "config", config: config({ "dev-bot-mdden": withDrive() }) }),
+      checkServers,
+      claim,
+    });
+    expect(checkServers).toHaveBeenCalledTimes(1);
+    // The check is the agent's own identity: its file, its grant, strict, and
+    // the output format whose first event lists the servers.
+    const checked = checkServers.mock.calls[0][0].spawnable.args;
+    expect(checked).toContain("--strict-mcp-config");
+    expect(checked[checked.indexOf("--mcp-config") + 1]).toBe(mcpConfigPath("dev-bot-mdden"));
+    expect(checked.join(" ")).toContain("--allowedTools mcp__markdownbrain mcp__gdrive --permission-mode auto");
+    expect(checked.join(" ")).toContain("--output-format stream-json --verbose");
+    expect(claim.mock.calls[0][1]).toEqual(["dev-bot-mdden"]);
+    expect(ran.spawned).toHaveLength(1);
+    expect(ran.out.join("\n")).not.toContain("did not connect");
+  });
+
+  it("471-S15: a connector that did not connect holds its agent by name, and the other agents are asked", async () => {
+    for (const reported of [{ markdownbrain: true, gdrive: false }, { markdownbrain: true }]) {
+      const claim = vi.fn(async (_token: string, _agents: string[]) => ({ work: [], refused: [] }));
+      const ran = await drive({
+        loadConfiguration: async () => ({
+          kind: "config",
+          config: config({ "dev-bot-mdden": withDrive(), "spec-warden": entry({ id: "agent-2", env: { harness: null, connectionKey: "MDBRAIN_KEY_SPEC_WARDEN" } }) }),
+        }),
+        roster: twoInRoster,
+        checkServers: states(reported),
+        claim,
+      });
+      const said = ran.out.join("\n");
+      expect(said).toContain("dev-bot-mdden");
+      expect(said).toContain("its connector gdrive did not connect. Open `claude`, check that the connector is signed in, and start `run` again.");
+      expect(claim.mock.calls[0][1]).toEqual(["spec-warden"]);
+    }
+  });
+
+  it("471-S15: a check that got no answer holds its agent too, and says which silence it was", async () => {
+    const claim = vi.fn(async (_token: string, _agents: string[]) => ({ work: [], refused: [] }));
+    const ran = await drive({
+      loadConfiguration: async () => ({ kind: "config", config: config({ "dev-bot-mdden": withDrive() }) }),
+      checkServers: async () => ({ kind: "unanswered", reason: "the harness ended without saying which servers connected" }),
+      claim,
+    });
+    expect(claim).not.toHaveBeenCalled();
+    expect(ran.out.join("\n")).toContain("its connector gdrive could not be checked: the harness ended without saying which servers connected");
+    expect(ran.code).toBe(1);
+  });
+
+  it("471-S16: with no connectors on any agent asked for, the harness is not started before the first poll", async () => {
+    const checkServers = vi.fn(states({}));
+    const order: string[] = [];
+    const ran = await drive({
+      checkServers,
+      count: async () => {
+        order.push("poll");
+        return { waiting: 1, capped: false };
+      },
+      startSession: async () => {
+        order.push("session");
+        return { stdout: good(), stderr: "", exitCode: 0, timedOut: false, stoppedBy: null, windows: false, signal: null, spawnProblem: null };
+      },
+    });
+    expect(checkServers).not.toHaveBeenCalled();
+    expect(order).toEqual(["poll", "session"]);
+    expect(ran.code).toBe(0);
+  });
+
+  it("471-S17: an identity-only agent with connectors is not checked", async () => {
+    const checkServers = vi.fn(states({}));
+    await drive({
+      loadConfiguration: async () => ({
+        kind: "config",
+        config: config({ "dev-bot-mdden": entry(), "spec-warden": withDrive({ id: "agent-2", pollsWork: false }) }),
+      }),
+      roster: twoInRoster,
+      checkServers,
+    });
+    expect(checkServers).not.toHaveBeenCalled();
+  });
+
+  it("the init line is read for each server's state, and any other line is not an answer", () => {
+    const init = JSON.stringify({
+      type: "system",
+      subtype: "init",
+      mcp_servers: [
+        { name: "markdownbrain", status: "connected" },
+        { name: "gdrive", status: "failed" },
+        { name: "gmail", status: "pending" },
+      ],
+    });
+    const read = claudeHarness.readServerStates(init)!;
+    expect([...read]).toEqual([["markdownbrain", true], ["gdrive", false], ["gmail", false]]);
+    expect(unconnected(["gdrive", "gmail", "notion"], read)).toEqual(["gdrive", "gmail", "notion"]);
+    expect(unconnected(["markdownbrain"], read)).toEqual([]);
+    expect(claudeHarness.readServerStates(JSON.stringify({ type: "system", subtype: "hook_started" }))).toBeNull();
+    expect(claudeHarness.readServerStates(JSON.stringify({ type: "assistant" }))).toBeNull();
+    expect(claudeHarness.readServerStates("not json")).toBeNull();
+  });
+
+  it("the check stops its child on the line that answers, and says so when a child ends without one", async () => {
+    const init = JSON.stringify({ type: "system", subtype: "init", mcp_servers: [{ name: "gdrive", status: "connected" }] });
+    // A child that answers and then would run for a minute: the check must not wait for it.
+    const answers = `process.stdout.write(${JSON.stringify(JSON.stringify({ type: "system", subtype: "hook_started" }) + "\n" + init + "\n")}); setTimeout(() => {}, 60000);`;
+    const started = Date.now();
+    const answered = await checkServers({
+      spawnable: { command: process.execPath, args: ["-e", answers], env: process.env as Record<string, string> },
+      cwd: process.cwd(),
+      read: claudeHarness.readServerStates,
+    });
+    expect(answered).toEqual({ kind: "states", states: new Map([["gdrive", true]]) });
+    expect(Date.now() - started).toBeLessThan(20_000);
+
+    const silent = await checkServers({
+      spawnable: { command: process.execPath, args: ["-e", "console.log('{}')"], env: process.env as Record<string, string> },
+      cwd: process.cwd(),
+      read: claudeHarness.readServerStates,
+    });
+    expect(silent).toEqual({ kind: "unanswered", reason: "the harness ended without saying which servers connected" });
+
+    const missing = await checkServers({
+      spawnable: { command: "mdbrain-no-such-harness", args: [], env: process.env as Record<string, string> },
+      cwd: process.cwd(),
+      read: claudeHarness.readServerStates,
+    });
+    expect(missing.kind).toBe("unanswered");
+
+    // A caller that is leaving stops the wait, and the child with it.
+    const leaving = new AbortController();
+    const waiting = checkServers({
+      spawnable: { command: process.execPath, args: ["-e", "setTimeout(() => {}, 60000)"], env: process.env as Record<string, string> },
+      cwd: process.cwd(),
+      read: claudeHarness.readServerStates,
+      signal: leaving.signal,
+    });
+    const stoppedAt = Date.now();
+    leaving.abort();
+    expect(await waiting).toEqual({ kind: "unanswered", reason: "the check was stopped before the harness answered" });
+    expect(Date.now() - stoppedAt).toBeLessThan(10_000);
+  }, 30_000);
+
+  it("the child of a check that was answered is no longer running: the answer is where it is stopped", async () => {
+    const init = JSON.stringify({ type: "system", subtype: "init", mcp_servers: [{ name: "gdrive", status: "connected" }] });
+    // The child says its own pid, answers, and would then run for a minute.
+    const script = `console.log(JSON.stringify({ pid: process.pid })); console.log(${JSON.stringify(init)}); setTimeout(() => {}, 60000);`;
+    let pid = 0;
+    const answered = await checkServers({
+      spawnable: { command: process.execPath, args: ["-e", script], env: process.env as Record<string, string> },
+      cwd: process.cwd(),
+      read: (line) => {
+        const said = JSON.parse(line) as { pid?: number };
+        if (typeof said.pid === "number") pid = said.pid;
+        return claudeHarness.readServerStates(line);
+      },
+    });
+    expect(answered.kind).toBe("states");
+    expect(pid).toBeGreaterThan(0);
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    // The stop is asked for and not awaited, so the process is given a moment
+    // to go; a child left running would still be there a minute from now.
+    const deadline = Date.now() + 10_000;
+    while (alive() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(alive()).toBe(false);
+  }, 30_000);
+
+  it("a check that fails is asked again before it holds anybody, and a connector that then connects is asked for work", async () => {
+    let asked = 0;
+    const checkServers = vi.fn(async (_request: import("../src/run/execute.ts").ServerCheckRequest) => {
+      asked += 1;
+      return { kind: "states" as const, states: new Map([["gdrive", asked > 1]]) };
+    });
+    const claim = vi.fn(async (_token: string, _agents: string[]) => ({ work: [], refused: [] }));
+    const waits: number[] = [];
+    const ran = await drive({
+      loadConfiguration: async () => ({ kind: "config", config: config({ "dev-bot-mdden": withDrive() }) }),
+      checkServers,
+      claim,
+      sleep: async (ms) => {
+        waits.push(ms);
+      },
+    });
+    expect(checkServers).toHaveBeenCalledTimes(2);
+    expect(waits[0]).toBe(3_000);
+    expect(claim.mock.calls[0][1]).toEqual(["dev-bot-mdden"]);
+    expect(ran.out.join("\n")).not.toContain("did not connect");
+
+    // Still failing after the last pause, it is held: three tries and no more.
+    const never = vi.fn(states({ gdrive: false }));
+    const held = await drive({ loadConfiguration: async () => ({ kind: "config", config: config({ "dev-bot-mdden": withDrive() }) }), checkServers: never });
+    expect(never).toHaveBeenCalledTimes(3);
+    expect(held.out.join("\n")).toContain("its connector gdrive did not connect");
+  });
+
+  it("the grant is read off the file a session is pointed at, so a file rewritten since start-up is granted what it holds", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mdbrain-connector-"));
+    try {
+      const path = join(dir, "agent-dev-bot-mdden.json");
+      // The entry this run read names no connector; the file, written since, names one.
+      writeFileSync(path, claudeHarness.mcpConfigText("MDBRAIN_KEY_DEV_BOT_MDDEN", { gdrive: DRIVE }));
+      expect(await suppliedConnectors(path, claudeHarness, {})).toEqual(["gdrive"]);
+      const ran = await drive({ writeMcpFile: async () => path, readMcpFile: async (file) => readFileSync(file, "utf8") });
+      const args = ran.spawned[0].args;
+      expect(args.slice(args.indexOf("--allowedTools") + 1, args.indexOf("--permission-mode"))).toEqual(["mcp__markdownbrain", "mcp__gdrive"]);
+
+      // A file that is gone, or is not an MCP file, falls back to the entry.
+      expect(await suppliedConnectors(join(dir, "absent.json"), claudeHarness, { connectors: { gmail: DRIVE } })).toEqual(["gmail"]);
+      writeFileSync(path, "not json");
+      expect(await suppliedConnectors(path, claudeHarness, {})).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("only a connector entry is read as one: the brain's server and a server of another kind are not granted by name", () => {
+    const text = JSON.stringify({
+      mcpServers: {
+        [MCP_SERVER_NAME]: { type: "claudeai-proxy", url: "https://example.com/mcp", id: "mcpsrv_x" },
+        gdrive: { type: "claudeai-proxy", url: DRIVE.url, id: DRIVE.id },
+        local: { type: "stdio", command: "something" },
+        web: { type: "http", url: "https://example.com/mcp" },
+      },
+    });
+    expect(claudeHarness.connectorsIn(text)).toEqual(["gdrive"]);
+    expect(claudeHarness.connectorsIn(claudeHarness.mcpConfigText("X"))).toEqual([]);
+    expect(claudeHarness.connectorsIn("{}")).toBeNull();
+  });
+
+  it("the check keeps no transcript, and a refused tool of the brain's server is read by the name the file gives it", () => {
+    expect(claudeHarness.buildConnectorCheck(invocation({ connectors: ["gdrive"] })).args).toContain("--no-session-persistence");
+    expect(claudeHarness.build(invocation()).args).not.toContain("--no-session-persistence");
+    const refused = readOutcome(ending({ exitCode: 0, stdout: good({ permission_denials: [{ tool_name: `mcp__${MCP_SERVER_NAME}__read_file` }] }) }));
+    expect(refused.workspaceToolsRefused).toBe(true);
+  });
 });

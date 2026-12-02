@@ -22,6 +22,7 @@
 // minor addition still reads.
 
 import { isAbsolute } from "node:path";
+import { MCP_SERVER_NAME, MCP_URL } from "../auth/project.ts";
 
 /** The shape this build writes and reads. */
 export const CONFIG_VERSION = 1;
@@ -56,6 +57,93 @@ export interface Limits {
   /** A duration with a unit, `2h`; the runner enforces it. */
   wallClock?: string;
 }
+
+/**
+ * One claude.ai connector a person named for one agent on this machine.
+ *
+ * Neither field is a secret: the id names a connector on a claude.ai account,
+ * and the call is authorised by the machine's own login to that account, so a
+ * config copied to a machine signed in elsewhere names an id that account does
+ * not have and the connector simply fails to connect there.
+ */
+export interface Connector {
+  /** The connector's id on the claude.ai account, `mcpsrv_…`. Per account. */
+  id: string;
+  /** The connector's own address, `https` only. */
+  url: string;
+}
+
+/**
+ * An agent's connectors, keyed by the name each has in a session — the server
+ * name its tools arrive under, `mcp__<name>__…`.
+ */
+export type Connectors = Record<string, Connector>;
+
+/** An empty connector map with no prototype, for the reason {@link newAgentMap} gives. */
+export function newConnectorMap(): Connectors {
+  return Object.create(null) as Connectors;
+}
+
+/** An entry's connectors as a list, in the order the file holds them; empty when it has none. */
+export function connectorsOf(entry: { connectors?: Connectors }): Array<[string, Connector]> {
+  return Object.entries(entry.connectors ?? {});
+}
+
+/** The names of an entry's connectors, in the order the file holds them. */
+export function connectorNames(entry: { connectors?: Connectors }): string[] {
+  return Object.keys(entry.connectors ?? {});
+}
+
+/**
+ * What is wrong with a connector's name, or null.
+ *
+ * The name is the server's key in the MCP file and the prefix its tools are
+ * granted by, so it is held to what both can carry without quoting: lower-case
+ * letters, digits and hyphens, starting with a letter. **The runner's own
+ * server name is refused**, because a second entry under it would replace the
+ * agent's connection to the brain, which is its identity.
+ */
+export function connectorNameProblem(name: string): string | null {
+  if (name === MCP_SERVER_NAME) return `"${MCP_SERVER_NAME}" is the name of the agent's own connection to its brain, and a connector cannot take it.`;
+  if (!/^[a-z][a-z0-9-]*$/.test(name)) return "A connector's name is lower-case letters, digits and hyphens, starting with a letter.";
+  return null;
+}
+
+/** What is wrong with a connector's id, or null. */
+export function connectorIdProblem(id: string): string | null {
+  return /^mcpsrv_[A-Za-z0-9_-]+$/.test(id) ? null : "A connector's id starts with mcpsrv_.";
+}
+
+/**
+ * What is wrong with a connector's address, or null.
+ *
+ * **The markdownbrain.ai MCP server is refused under any name.** That connector
+ * is the person's own connection to a brain, and an agent's session is pinned
+ * to the agent's identity precisely so that it never holds the person's.
+ */
+export function connectorUrlProblem(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return "A connector's url is an https address.";
+  }
+  if (parsed.protocol !== "https:") return "A connector's url is an https address.";
+  // A placeholder is refused because the harness expands `${NAME}` in this file
+  // from the session's environment, so the address read here would not be the
+  // address used.
+  if (url.includes("${")) return "A connector's url is an https address, written out in full.";
+  // By hostname, with the root's trailing dot taken off, so two spellings of
+  // one host are one host.
+  if (parsed.hostname.toLowerCase().replace(/\.$/, "") === new URL(MCP_URL).hostname) {
+    return "That is markdownbrain.ai's own MCP server, which would give the agent your connection to the brain beside its own; it cannot be a connector.";
+  }
+  return null;
+}
+
+/** The sentence refusing connectors on an agent that pays with an API key. */
+export const CONNECTORS_NEED_ACCOUNT =
+  "connectors need this machine's own Claude Code account, and this agent pays with an API key";
 
 /** One agent this machine runs. Keyed in the file by the agent's display name. */
 export interface AgentEntry {
@@ -106,6 +194,20 @@ export interface AgentEntry {
     connectionKey: string;
   };
   limits: Limits;
+  /**
+   * The claude.ai connectors this agent's sessions are handed, by name.
+   *
+   * **Absent is none**, and the field is written only when it holds one. Every
+   * tool of a named connector is pre-approved, writes included, so naming one
+   * here is the whole decision. The list lives in this file and nowhere else:
+   * it says what this machine's login may lend this agent, which is a fact
+   * about the machine and not about the brain.
+   *
+   * A build older than this field reads past it, so its sessions run without
+   * the connectors and a save from it drops them. That fails safe: the older
+   * build grants less, never more.
+   */
+  connectors?: Connectors;
 }
 
 /** The whole file, as this build understands it. */
@@ -155,6 +257,13 @@ function writtenLimits(limits: Limits): Limits {
   const out: Limits = {};
   if (limits.maxBudgetUsd !== undefined) out.maxBudgetUsd = limits.maxBudgetUsd;
   if (limits.wallClock !== undefined) out.wallClock = limits.wallClock;
+  return out;
+}
+
+/** The connectors as written: by name in the order held, each field in a stable order. */
+function writtenConnectors(connectors: Connectors): Connectors {
+  const out = newConnectorMap();
+  for (const [name, connector] of Object.entries(connectors)) out[name] = { id: connector.id, url: connector.url };
   return out;
 }
 
@@ -231,6 +340,40 @@ function readLimits(v: unknown, at: string): Limits | string {
   return limits;
 }
 
+/**
+ * An agent's `connectors`, where **absent is none**.
+ *
+ * Each refusal is one sentence naming the agent and the connector, and the
+ * rules are the three judges above, which `configure` asks through as well, so
+ * a file written by hand and an answer typed on the screen are held to one
+ * standard.
+ *
+ * @param paysWithKey whether the entry names an API key for its harness;
+ *   connectors load only for a claude.ai login, so the pair cannot work
+ * @returns the connectors, undefined for none, or the sentence refusing them
+ */
+function readConnectors(v: unknown, at: string, paysWithKey: boolean): Connectors | undefined | { message: string } {
+  if (v === undefined || v === null) return undefined;
+  if (!isRecord(v)) return { message: `${at}.connectors must be an object of connectors by name.` };
+  const names = Object.keys(v);
+  if (names.length === 0) return undefined;
+  if (paysWithKey) return { message: `${at}.connectors cannot be used: ${CONNECTORS_NEED_ACCOUNT}.` };
+  const connectors = newConnectorMap();
+  for (const name of names) {
+    const where = `${at}.connectors["${name}"]`;
+    const named = connectorNameProblem(name);
+    if (named !== null) return { message: `${where} is refused: ${named}` };
+    const entry = v[name];
+    if (!isRecord(entry)) return { message: `${where} must be an object with an id and a url.` };
+    const id = typeof entry.id === "string" ? connectorIdProblem(entry.id) : "A connector's id starts with mcpsrv_.";
+    if (id !== null) return { message: `${where}.id is refused: ${id}` };
+    const url = typeof entry.url === "string" ? connectorUrlProblem(entry.url) : "A connector's url is an https address.";
+    if (url !== null) return { message: `${where}.url is refused: ${url}` };
+    connectors[name] = { id: entry.id as string, url: entry.url as string };
+  }
+  return connectors;
+}
+
 function readVariable(v: unknown, at: string): string | { message: string } {
   if (typeof v !== "string" || v === "") return { message: `${at} must name an environment variable.` };
   if (looksLikeSecret(v)) {
@@ -276,7 +419,13 @@ function readAgent(name: string, v: unknown): AgentEntry | string {
     return `${at}.pollsWork must be true or false: true asks for this agent's work, false keeps its identity for \`mdbrain as\` and never polls it.`;
   }
   const pollsWork = v.pollsWork === undefined ? true : v.pollsWork;
-  return { id: v.id, harness: v.harness as HarnessId, pollsWork, cwd: v.cwd, env: { harness, connectionKey }, limits };
+  const connectors = readConnectors(v.connectors, at, harness !== null);
+  if (connectors !== undefined && "message" in connectors && typeof connectors.message === "string") return connectors.message;
+  const entry: AgentEntry = { id: v.id, harness: v.harness as HarnessId, pollsWork, cwd: v.cwd, env: { harness, connectionKey }, limits };
+  // Set only when there is one, so an entry with none carries no `connectors`
+  // key at all and compares equal to one read from a file that never had it.
+  if (connectors !== undefined) entry.connectors = connectors as Connectors;
+  return entry;
 }
 
 /**
@@ -367,6 +516,9 @@ export function serializeConfig(config: Config): string {
       // set: absent is none, so the file says a limit exactly where somebody
       // chose one.
       ...(hasLimits(entry.limits) ? { limits: writtenLimits(entry.limits) } : {}),
+      // Written only for an agent that has one, each as its id and its url in
+      // that order, so absent goes on meaning none.
+      ...(connectorNames(entry).length > 0 ? { connectors: writtenConnectors(entry.connectors!) } : {}),
     };
   }
   const out: Record<string, unknown> = { version: config.version };

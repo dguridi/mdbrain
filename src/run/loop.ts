@@ -83,6 +83,36 @@ export function holdReason(
   return null;
 }
 
+/**
+ * Why an agent is held when a check of its connectors found some not connected.
+ *
+ * **Held, rather than run without them.** An agent whose instruction says to
+ * read a folder in a document store, started with no document store, spends
+ * real money and reports that it could not; held here it costs nothing, and the
+ * sentence says what to do.
+ *
+ * @param missing the connectors that did not connect, as the configuration names them
+ */
+export function connectorHoldReason(missing: readonly string[]): string {
+  const named = missing.length === 1 ? missing[0] : `${missing.slice(0, -1).join(", ")} and ${missing[missing.length - 1]}`;
+  return missing.length === 1
+    ? `its connector ${named} did not connect. Open \`claude\`, check that the connector is signed in, and start \`run\` again.`
+    : `its connectors ${named} did not connect. Open \`claude\`, check that each connector is signed in, and start \`run\` again.`;
+}
+
+/**
+ * Why an agent is held when its connectors could not be checked at all.
+ *
+ * Held like a connector that failed, and for the same reason: the check exists
+ * because the way a connector is admitted may stop working with an update of
+ * the harness, and a check that no longer gets an answer is how that would look.
+ *
+ * @param reason which silence it was, in the checker's words
+ */
+export function connectorUncheckedReason(connectors: readonly string[], reason: string): string {
+  return `its ${connectors.length === 1 ? "connector" : "connectors"} ${connectors.join(", ")} could not be checked: ${reason}. Run \`claude\` in a shell to see whether it starts, and start \`run\` again.`;
+}
+
 /** What startup decided about every configured agent. */
 export interface Startup {
   asking: string[];

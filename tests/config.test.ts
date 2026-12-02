@@ -295,7 +295,7 @@ describe("the config store", () => {
   });
 
   it("writes one MCP file per agent under the config root, naming the variable and never a value", async () => {
-    const path = await writeMcpConfig("dev-bot-mdden", "MDBRAIN_KEY_DEV_BOT_MDDEN", claudeHarness);
+    const path = await writeMcpConfig("dev-bot-mdden", { env: { harness: null, connectionKey: "MDBRAIN_KEY_DEV_BOT_MDDEN" } }, claudeHarness);
     expect(path).toBe(mcpConfigPath("dev-bot-mdden"));
     expect(path.startsWith(join(root, "config"))).toBe(true);
     const text = readFileSync(path, "utf8");
@@ -309,7 +309,7 @@ describe("the config store", () => {
     const path = mcpConfigPath("dev-bot-mdden");
     mkdirSync(join(root, "config", "mcp"), { recursive: true });
     writeFileSync(path, JSON.stringify({ mcpServers: { "old-name": { type: "http", url: "https://mcp.example.invalid/mcp" } } }));
-    await writeMcpConfig("dev-bot-mdden", "MDBRAIN_KEY_DEV_BOT_MDDEN", claudeHarness);
+    await writeMcpConfig("dev-bot-mdden", { env: { harness: null, connectionKey: "MDBRAIN_KEY_DEV_BOT_MDDEN" } }, claudeHarness);
     expect(readFileSync(path, "utf8")).toBe(claudeHarness.mcpConfigText("MDBRAIN_KEY_DEV_BOT_MDDEN"));
     expect(readdirSync(join(root, "config", "mcp"))).toEqual(["agent-dev-bot-mdden.json"]);
   });
@@ -318,10 +318,10 @@ describe("the config store", () => {
     // Not an optimisation being pinned: `run` writes every agent's file at
     // startup, and a write that changes nothing is still a moment when a
     // harness another process started could find the file mid-replacement.
-    const path = await writeMcpConfig("dev-bot-mdden", "MDBRAIN_KEY_DEV_BOT_MDDEN", claudeHarness);
+    const path = await writeMcpConfig("dev-bot-mdden", { env: { harness: null, connectionKey: "MDBRAIN_KEY_DEV_BOT_MDDEN" } }, claudeHarness);
     const past = new Date(2020, 0, 1);
     utimesSync(path, past, past);
-    await writeMcpConfig("dev-bot-mdden", "MDBRAIN_KEY_DEV_BOT_MDDEN", claudeHarness);
+    await writeMcpConfig("dev-bot-mdden", { env: { harness: null, connectionKey: "MDBRAIN_KEY_DEV_BOT_MDDEN" } }, claudeHarness);
     expect(statSync(path).mtimeMs).toBe(past.getTime());
   });
 
@@ -333,7 +333,7 @@ describe("the config store", () => {
     writeFileSync(path, "stale");
     const reader = openSync(path, "r");
     setTimeout(() => closeSync(reader), 60);
-    await writeMcpConfig("dev-bot-mdden", "MDBRAIN_KEY_DEV_BOT_MDDEN", claudeHarness);
+    await writeMcpConfig("dev-bot-mdden", { env: { harness: null, connectionKey: "MDBRAIN_KEY_DEV_BOT_MDDEN" } }, claudeHarness);
     expect(readFileSync(path, "utf8")).toBe(claudeHarness.mcpConfigText("MDBRAIN_KEY_DEV_BOT_MDDEN"));
     expect(readdirSync(join(root, "config", "mcp"))).toEqual(["agent-dev-bot-mdden.json"]);
   });
@@ -344,7 +344,7 @@ describe("the config store", () => {
     writeFileSync(path, "stale");
     const reader = openSync(path, "r");
     try {
-      await expect(writeMcpConfig("dev-bot-mdden", "MDBRAIN_KEY_DEV_BOT_MDDEN", claudeHarness)).rejects.toMatchObject({ code: "EPERM" });
+      await expect(writeMcpConfig("dev-bot-mdden", { env: { harness: null, connectionKey: "MDBRAIN_KEY_DEV_BOT_MDDEN" } }, claudeHarness)).rejects.toMatchObject({ code: "EPERM" });
     } finally {
       closeSync(reader);
     }
@@ -384,7 +384,7 @@ describe("the config store", () => {
   });
 
   it("syncing writes one file per configured agent and removes the files of agents no longer configured, reporting each", async () => {
-    await writeMcpConfig("gone-bot", "MDBRAIN_KEY_GONE_BOT", claudeHarness);
+    await writeMcpConfig("gone-bot", { env: { harness: null, connectionKey: "MDBRAIN_KEY_GONE_BOT" } }, claudeHarness);
     const { mcpPaths, removed } = await syncMcpConfigs(config());
     expect(Object.keys(mcpPaths)).toEqual(["dev-bot-mdden"]);
     expect(existsSync(mcpPaths["dev-bot-mdden"])).toBe(true);
@@ -701,5 +701,86 @@ describe("177: limits are opt-in", () => {
     expect(written.both.limits).toEqual({ maxBudgetUsd: 20, wallClock: "2h" });
     expect(text).not.toContain("bounds");
     expect(text).not.toContain("maxTurns");
+  });
+});
+
+describe("connectors named for an agent", () => {
+  const DRIVE = { id: "mcpsrv_01DriveExample", url: "https://drivemcp.googleapis.com/mcp/v1" };
+  /** The file's text for one account-paid agent, with whatever is laid over its entry. */
+  const fileWith = (over: Record<string, unknown>, env: Record<string, unknown> = { connectionKey: "MDBRAIN_KEY_INVESTIGATOR_BOT" }) =>
+    JSON.stringify({
+      version: 1,
+      agents: { "investigator-bot": { id: "a-1", harness: "claude", cwd: process.platform === "win32" ? "C:\\brains\\m" : "/brains/m", env, ...over } },
+    });
+  const read = (text: string) => {
+    const reading = parseConfig(text);
+    if (reading.kind !== "config") throw new Error(reading.message);
+    return reading.config;
+  };
+  const refusal = (text: string) => {
+    const reading = parseConfig(text);
+    return reading.kind === "problem" ? reading.message : "";
+  };
+
+  it("471-S1: absent means none, and saving writes no connectors key", () => {
+    const config = read(fileWith({}));
+    expect(config.agents["investigator-bot"].connectors).toBeUndefined();
+    expect(config.agents["investigator-bot"]).not.toHaveProperty("connectors");
+    expect(serializeConfig(config)).not.toContain("connectors");
+    // An empty object is none as well, and is not written back.
+    expect(serializeConfig(read(fileWith({ connectors: {} })))).not.toContain("connectors");
+  });
+
+  it("471-S2: a connector round-trips with its name, id and url unchanged", () => {
+    const config = read(fileWith({ connectors: { gdrive: DRIVE } }));
+    expect(config.agents["investigator-bot"].connectors).toEqual({ gdrive: DRIVE });
+    const again = read(serializeConfig(config));
+    expect(again.agents["investigator-bot"].connectors).toEqual({ gdrive: DRIVE });
+    expect(JSON.parse(serializeConfig(config)).agents["investigator-bot"].connectors).toEqual({ gdrive: DRIVE });
+    expect(serializeConfig(again)).toBe(serializeConfig(config));
+  });
+
+  it("471-S3: a connector under the runner's own server name is refused, naming the agent and the key", () => {
+    const said = refusal(fileWith({ connectors: { markdownbrain: DRIVE } }));
+    expect(said).toContain('agents["investigator-bot"].connectors["markdownbrain"]');
+    expect(said).toContain("the agent's own connection to its brain");
+    expect(said.split("\n")).toHaveLength(1);
+  });
+
+  it("471-S4: the markdownbrain.ai MCP server is refused as a connector under any name", () => {
+    for (const name of ["brain", "gdrive", "notes"]) {
+      const said = refusal(fileWith({ connectors: { [name]: { id: DRIVE.id, url: MCP_URL } } }));
+      expect(said).toContain(`agents["investigator-bot"].connectors["${name}"].url`);
+      expect(said).toContain("markdownbrain.ai's own MCP server");
+    }
+    // The host is what is recognised, whatever the path or the case.
+    const host = new URL(MCP_URL).host.toUpperCase();
+    expect(refusal(fileWith({ connectors: { brain: { id: DRIVE.id, url: `https://${host}/another/path` } } }))).toContain("markdownbrain.ai's own MCP server");
+    // And however the host is spelled: with the root's dot, or with a port.
+    const name = new URL(MCP_URL).hostname;
+    for (const url of [`https://${name}./mcp`, `https://${name}:443/mcp`, `https://${name}:8443/mcp`]) {
+      expect(refusal(fileWith({ connectors: { brain: { id: DRIVE.id, url } } }))).toContain("markdownbrain.ai's own MCP server");
+    }
+    // An address the harness would fill in from the environment is not an address that can be judged.
+    expect(refusal(fileWith({ connectors: { brain: { id: DRIVE.id, url: "https://${SOME_HOST}/mcp" } } }))).toContain("written out in full");
+  });
+
+  it("471-S5: a malformed name, id or url is refused by name", () => {
+    for (const name of ["GDrive", "g_drive", "1drive", "g drive"]) {
+      expect(refusal(fileWith({ connectors: { [name]: DRIVE } }))).toContain(`connectors["${name}"] is refused`);
+    }
+    expect(refusal(fileWith({ connectors: { gdrive: { ...DRIVE, id: "srv_123" } } }))).toContain('connectors["gdrive"].id is refused');
+    expect(refusal(fileWith({ connectors: { gdrive: { url: DRIVE.url } } }))).toContain('connectors["gdrive"].id is refused');
+    expect(refusal(fileWith({ connectors: { gdrive: { ...DRIVE, url: "http://drivemcp.googleapis.com/mcp/v1" } } }))).toContain('connectors["gdrive"].url is refused');
+    expect(refusal(fileWith({ connectors: { gdrive: { ...DRIVE, url: "not an address" } } }))).toContain('connectors["gdrive"].url is refused');
+    expect(refusal(fileWith({ connectors: ["gdrive"] }))).toContain("connectors must be an object");
+  });
+
+  it("471-S6: an agent that pays with an API key cannot hold connectors, and the sentence says why", () => {
+    const said = refusal(fileWith({ connectors: { gdrive: DRIVE } }, { harness: "ANTHROPIC_API_KEY", connectionKey: "MDBRAIN_KEY_INVESTIGATOR_BOT" }));
+    expect(said).toContain('agents["investigator-bot"].connectors');
+    expect(said).toContain("connectors need this machine's own Claude Code account");
+    // The same agent with no connectors still reads.
+    expect(parseConfig(fileWith({}, { harness: "ANTHROPIC_API_KEY", connectionKey: "MDBRAIN_KEY_INVESTIGATOR_BOT" })).kind).toBe("config");
   });
 });

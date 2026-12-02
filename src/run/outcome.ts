@@ -13,6 +13,8 @@
 //
 // Pure: text in, an outcome out. No process, no clock, no disk.
 
+import { MCP_SERVER_NAME } from "../auth/project.ts";
+
 /**
  * Every outcome a session can have, as a value.
  *
@@ -60,6 +62,10 @@ export interface Outcome {
    * connection key, so a session refused it is the one outcome that points at
    * the key rather than at the work. Matching the prose to find that out would
    * tie a decision to a sentence written to be read by a person.
+   *
+   * **False when only a connector's tools were refused.** A connector is
+   * reached through the machine's own login and never with the connection key,
+   * so that refusal says nothing about the key.
    */
   workspaceToolsRefused: boolean;
 }
@@ -117,8 +123,9 @@ const nameList = (names: readonly string[]): string =>
 /**
  * Whether a refused tool belongs to a server the runner supplied.
  *
- * The prefix is enough because of `--strict-mcp-config`: the only MCP server a
- * session can see is the one written for it, so every `mcp__` tool in a denial
+ * The prefix is enough because of `--strict-mcp-config`: the only MCP servers a
+ * session can see are the ones written for it — the brain's, and any connector
+ * the configuration names for the agent — so every `mcp__` tool in a denial
  * came from this program's own file and its own grant.
  *
  * **A denial this build could not read counts as one of ours**, for the reason
@@ -131,6 +138,28 @@ export function isSuppliedTool(name: string): boolean {
 }
 
 /**
+ * The server a refused MCP tool belongs to, read off the tool's own name
+ * (`mcp__<server>__<tool>`), or null when the name does not say.
+ */
+export function serverOfTool(name: string): string | null {
+  const match = /^mcp__(.+?)(?:__|$)/.exec(name);
+  return match ? match[1] : null;
+}
+
+/**
+ * Whether a refused tool is the brain's own, or one this build could not read.
+ *
+ * A connector's tool is supplied by the runner too, but it is not *the
+ * workspace*: it is reached through the machine's login, so a refusal of it
+ * neither points at the connection key nor leaves the session unable to report.
+ */
+export function isWorkspaceTool(name: string): boolean {
+  if (name === UNNAMED_TOOL) return true;
+  const server = serverOfTool(name);
+  return server === null || server === MCP_SERVER_NAME;
+}
+
+/**
  * What to say when the session was refused a tool the runner itself supplied.
  *
  * **This one is terminal and it is the runner's own fault**: the workspace
@@ -138,13 +167,30 @@ export function isSuppliedTool(name: string): boolean {
  * says what it did, so a session refused it has nothing left to be doing. The
  * message says where the fix lives, and that is this program rather than the
  * person's machine — nothing they can change makes it right.
+ *
+ * **It names the server each refused tool belongs to.** A connector's tools
+ * are supplied and granted by the runner as the brain's are, so a refusal of
+ * one is the same kind of fault, but it is not a fault in the connection to
+ * the brain and must not be reported as one: a person sent to check the
+ * connection key over a refused document-store call is sent to the wrong place.
  */
 export function permissionRefusedMessage(denied: readonly string[]): string {
   const plural = denied.length === 1 ? "it was refused" : "they were refused";
+  const connectors = [...new Set(denied.filter((tool) => !isWorkspaceTool(tool)).map((tool) => serverOfTool(tool)!))];
+  const workspace = denied.some(isWorkspaceTool);
+  if (connectors.length === 0) {
+    return (
+      `The session was refused the workspace tools the runner handed it. It needed ${nameList(denied)}, and ${plural} — ` +
+      `these come from the MCP file this program writes and the grant it passes with it, so a session refused them ` +
+      `cannot read its instruction's subject or report what it did. This is the runner's own configuration, not the machine's.`
+    );
+  }
+  const whose = `${connectors.length === 1 ? "its connector" : "its connectors"} ${nameList(connectors)}`;
   return (
-    `The session was refused the workspace tools the runner handed it. It needed ${nameList(denied)}, and ${plural} — ` +
-    `these come from the MCP file this program writes and the grant it passes with it, so a session refused them ` +
-    `cannot read its instruction's subject or report what it did. This is the runner's own configuration, not the machine's.`
+    `The session was refused tools of ${workspace ? `the workspace and of ${whose}` : whose}, which the runner handed it. ` +
+    `It needed ${nameList(denied)}, and ${plural} — ` +
+    `every tool of a connector named for an agent is granted with the MCP file this program writes, so a refusal is the runner's own configuration, not the machine's` +
+    (workspace ? "." : ", and it is not a fault in the connection to the brain.")
   );
 }
 
@@ -341,7 +387,7 @@ export function readOutcome(end: SessionEnd): Outcome {
       return {
         ...base,
         kind: "failed",
-        workspaceToolsRefused: true,
+        workspaceToolsRefused: supplied.some(({ tool }) => isWorkspaceTool(tool)),
         message: `${permissionRefusedMessage(supplied.map(({ tool }) => tool))}${alsoFailed}${alsoDeclined}`,
       };
     }

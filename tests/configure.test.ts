@@ -20,6 +20,11 @@ import {
   idsToForget,
   judgeBudget,
   judgeCeiling,
+  judgeConnectorId,
+  judgeConnectorName,
+  judgeConnectorUrl,
+  connectorCheckWarning,
+  withoutConnectorsForKey,
   judgeCwd,
   judgeDuration,
   judgeSelection,
@@ -40,7 +45,8 @@ import {
 import { configureScreen, type ScreenPlan } from "../src/configure/screen.ts";
 import { configure, noTerminalMessage, runConfigure, type ConfigureDeps } from "../src/commands/configure.ts";
 import { login } from "../src/commands/login.ts";
-import { parseConfig, serializeConfig, type Config } from "../src/config/schema.ts";
+import { connectorIdProblem, connectorNameProblem, connectorUrlProblem, parseConfig, serializeConfig, type Config } from "../src/config/schema.ts";
+import { MCP_URL } from "../src/auth/project.ts";
 import { configPath } from "../src/config/paths.ts";
 import { draftPath, mcpConfigPath } from "../src/config/store.ts";
 import type { ConnectionKeyStore } from "../src/config/secrets.ts";
@@ -1191,6 +1197,258 @@ describe("the screen", () => {
     expect(lastFrame()).toMatch(/› Directory\s+/);
   });
 
+  /** One agent that pays with the machine's account, which is the only kind that may hold a connector. */
+  const DRIVE = { id: "mcpsrv_01DriveExample", url: "https://drivemcp.googleapis.com/mcp/v1" };
+  const accountAgent = (connectors?: Record<string, { id: string; url: string }>): Config => {
+    const config = existing();
+    config.agents["dev-bot-mdden"] = {
+      ...config.agents["dev-bot-mdden"],
+      env: { harness: null, connectionKey: "MDBRAIN_KEY_DEV_BOT_MDDEN" },
+      limits: {},
+      ...(connectors ? { connectors } : {}),
+    };
+    return config;
+  };
+  /** The frame as one line, the gutter and the wrapping taken out, for a sentence longer than the terminal is wide. */
+  const flat = (frame: string | undefined) => (frame ?? "").replace(/\s*\n│\s*/g, " ").replace(/\s+/g, " ");
+  const typeIn = async (stdin: { write: (text: string) => void }, text: string) => {
+    for (const c of text) stdin.write(c);
+    await tick();
+    stdin.write("\r");
+    await tick();
+  };
+  /** From the menu: open the first agent and its Connectors row, the last of an account agent's five. */
+  const openConnectors = async (stdin: { write: (text: string) => void }) => {
+    stdin.write("\r");
+    await tick();
+    for (let i = 0; i < 4; i++) { stdin.write(DOWN); await tick(); }
+    stdin.write("\r");
+    await tick();
+  };
+  /** From an agent's rows: back to the menu and down to *Save and leave*. */
+  const saveFromRows = async (stdin: { write: (text: string) => void }) => {
+    stdin.write(ESC);
+    await tick();
+    for (let i = 0; i < 3; i++) { stdin.write(DOWN); await tick(); }
+    stdin.write("\r");
+    await tick();
+  };
+
+  it("471-S18: the walk asks nothing about connectors", async () => {
+    let done: Answers | null = null;
+    const { lastFrame, stdin } = render(configureScreen(plan(), (a) => { done = a; }));
+    await tick();
+    const asked: string[] = [lastFrame() ?? ""];
+    stdin.write(" ");
+    await tick();
+    stdin.write("\r");
+    await tick();
+    asked.push(lastFrame() ?? "");
+    stdin.write("\r"); // polls
+    await tick();
+    while (done === null && asked.length < 8) {
+      asked.push(lastFrame() ?? "");
+      stdin.write("\r");
+      await tick();
+    }
+    expect(done).not.toBeNull();
+    expect(asked.join("\n")).not.toMatch(/[Cc]onnector/);
+    expect(serializeConfig(assembleConfig(done as unknown as Answers))).not.toContain("connectors");
+  });
+
+  it("471-S19: an account agent has one Connectors row reading none; an agent paid for by a key has none", () => {
+    const paidByAccount = agentDefaults("dev-bot-mdden", accountAgent().agents["dev-bot-mdden"], cwd);
+    expect(agentRows(paidByAccount).filter((r) => r.kind === "connectors")).toEqual([{ kind: "connectors", label: "Connectors", value: "none" }]);
+    const withOne = agentDefaults("dev-bot-mdden", accountAgent({ gdrive: DRIVE, gmail: DRIVE }).agents["dev-bot-mdden"], cwd);
+    expect(agentRows(withOne).filter((r) => r.kind === "connectors")).toEqual([{ kind: "connectors", label: "Connectors", value: "gdrive, gmail" }]);
+    const paidByKey = agentDefaults("dev-bot-mdden", existing().agents["dev-bot-mdden"], cwd);
+    expect(agentRows(paidByKey).some((r) => r.kind === "connectors")).toBe(false);
+    // An identity-only agent is still one a person drives, so it keeps the row.
+    expect(agentRows({ ...paidByAccount, pollsWork: false }).some((r) => r.kind === "connectors")).toBe(true);
+  });
+
+  it("471-S20: adding a connector from its row writes that connector and changes nothing else in the file", async () => {
+    let done: Answers | null = null;
+    const { lastFrame, stdin } = render(configureScreen(menuPlan(accountAgent()), (a) => { done = a; }));
+    await tick();
+    await openConnectors(stdin);
+    expect(lastFrame()).toContain("dev-bot-mdden: connectors");
+    expect(lastFrame()).toContain("pre-approved for this agent, writes included");
+    expect(lastFrame()).toContain("› Add a connector…");
+    stdin.write("\r");
+    await tick();
+    expect(lastFrame()).toContain("A name for the connector");
+    await typeIn(stdin, "gdrive");
+    expect(lastFrame()).toContain("The address of gdrive");
+    await typeIn(stdin, DRIVE.url);
+    expect(lastFrame()).toContain("The id of gdrive on this machine's claude.ai account, pasted.");
+    expect(lastFrame()).toContain("claude --debug-file");
+    expect(flat(lastFrame())).toContain('search the file for "claude.ai proxy transport"');
+    await typeIn(stdin, DRIVE.id);
+    expect(lastFrame()).toMatch(/› gdrive\s+https:\/\/drivemcp\.googleapis\.com/);
+    stdin.write(ESC);
+    await tick();
+    expect(lastFrame()).toMatch(/› Connectors\s+gdrive/);
+    stdin.write(ESC);
+    await tick();
+    expect(lastFrame()).toMatch(/Save and leave\s+1 change/);
+    for (let i = 0; i < 3; i++) { stdin.write(DOWN); await tick(); }
+    stdin.write("\r");
+    await tick();
+    const before = JSON.parse(serializeConfig(accountAgent()));
+    const after = JSON.parse(serializeConfig(assembleConfig(done as unknown as Answers)));
+    expect(after.agents["dev-bot-mdden"].connectors).toEqual({ gdrive: DRIVE });
+    delete after.agents["dev-bot-mdden"].connectors;
+    expect(after).toEqual(before);
+    // And what was written reads back.
+    expect(parseConfig(serializeConfig(assembleConfig(done as unknown as Answers))).kind).toBe("config");
+  });
+
+  it("471-S21: the runner's own name and the markdownbrain.ai MCP address are refused where they are typed, and stay in the field", async () => {
+    // The judges are the schema's own, so the screen cannot accept what the file refuses.
+    expect(judgeConnectorName("markdownbrain", [])).toEqual({ ok: false, problem: connectorNameProblem("markdownbrain") });
+    expect(judgeConnectorUrl(MCP_URL)).toEqual({ ok: false, problem: connectorUrlProblem(MCP_URL) });
+    expect(judgeConnectorId("srv_1")).toEqual({ ok: false, problem: connectorIdProblem("srv_1") });
+    expect(judgeConnectorName("gdrive", ["gdrive"])).toMatchObject({ ok: false });
+    expect(judgeConnectorName(" gdrive ", [])).toEqual({ ok: true, value: "gdrive" });
+
+    const { lastFrame, stdin } = render(configureScreen(menuPlan(accountAgent()), () => {}));
+    await tick();
+    await openConnectors(stdin);
+    stdin.write("\r");
+    await tick();
+    await typeIn(stdin, "markdownbrain");
+    expect(flat(lastFrame())).toContain("the agent's own connection to its brain");
+    expect(lastFrame()).toContain("A name for the connector");
+    expect(lastFrame()).toMatch(/❯ markdownbrain/);
+    stdin.write(backspaces("markdownbrain".length));
+    await tick();
+    await typeIn(stdin, "brain");
+    expect(lastFrame()).toContain("The address of brain");
+    await typeIn(stdin, MCP_URL);
+    expect(flat(lastFrame())).toContain("markdownbrain.ai's own MCP server");
+    expect(lastFrame()).toContain("The address of brain");
+    expect(lastFrame()).toContain(`❯ ${MCP_URL}`);
+  });
+
+  it("471-S22: moving an agent with a connector to an API key says its connectors go, and removes them once confirmed", async () => {
+    let done: Answers | null = null;
+    const { lastFrame, stdin } = render(configureScreen(menuPlan(accountAgent({ gdrive: DRIVE })), (a) => { done = a; }));
+    await tick();
+    const toApiKey = async () => {
+      stdin.write(DOWN); // Pays with
+      await tick();
+      stdin.write("\r");
+      await tick();
+      stdin.write(DOWN); // the API key is the second option for an account agent
+      await tick();
+      stdin.write("\r");
+      await tick();
+    };
+    stdin.write("\r"); // open the agent
+    await tick();
+    await toApiKey();
+    expect(flat(lastFrame())).toContain("paying with an API key removes dev-bot-mdden's connector: gdrive");
+    expect(lastFrame()).toContain("y to go on, any other key to go back");
+    // Any other key goes back and nothing has changed.
+    stdin.write("n");
+    await tick();
+    expect(lastFrame()).toMatch(/Connectors\s+gdrive/);
+    expect(lastFrame()).toMatch(/Pays with\s+this machine's own Claude Code account/);
+    stdin.write(UP); // back to Directory, so the same keys reach Pays with again
+    await tick();
+    await toApiKey();
+    stdin.write("y");
+    await tick();
+    expect(lastFrame()).toContain("Which environment variable holds dev-bot-mdden's harness credential?");
+    stdin.write("\r");
+    await tick();
+    expect(lastFrame()).toMatch(/Key variable\s+ANTHROPIC_API_KEY/);
+    expect(lastFrame()).not.toContain("Connectors");
+    await saveFromRows(stdin);
+    const text = serializeConfig(assembleConfig(done as unknown as Answers));
+    const saved = JSON.parse(text);
+    expect(saved.agents["dev-bot-mdden"]).not.toHaveProperty("connectors");
+    expect(saved.agents["dev-bot-mdden"].env.harness).toBe("ANTHROPIC_API_KEY");
+    expect(parseConfig(text).kind).toBe("config");
+  });
+
+  it("a draft that removed an agent's last connector is not overruled by the config that still names it", () => {
+    const drive = { id: "mcpsrv_drive", url: "https://drivemcp.googleapis.com/mcp/v1" };
+    const account = existing().agents["dev-bot-mdden"];
+    account.env = { ...account.env, harness: null };
+    account.connectors = { gdrive: drive };
+    expect(agentDefaults("dev-bot-mdden", account, "/elsewhere").connectors).toEqual({ gdrive: drive });
+    // An empty object is the answer "none": the removal survives being laid over the config.
+    expect(agentDefaults("dev-bot-mdden", account, "/elsewhere", { id: "a-1", connectors: {} }).connectors).toBeUndefined();
+    // A draft that never reached the row leaves the config's connectors standing.
+    expect(agentDefaults("dev-bot-mdden", account, "/elsewhere", { id: "a-1", cwd: "/from-draft" }).connectors).toEqual({ gdrive: drive });
+  });
+
+  it("a connector that does not connect when it is added is kept, with a warning", async () => {
+    let done: Answers | null = null;
+    const checked: string[] = [];
+    const checkConnector: ScreenPlan["checkConnector"] = async (agent, name) => {
+      checked.push(`${agent.name}:${name}`);
+      return connectorCheckWarning(name, false);
+    };
+    const { lastFrame, stdin } = render(configureScreen(menuPlan(accountAgent(), { checkConnector }), (a) => { done = a; }));
+    await tick();
+    await openConnectors(stdin);
+    stdin.write("\r");
+    await tick();
+    await typeIn(stdin, "gdrive");
+    await typeIn(stdin, DRIVE.url);
+    await typeIn(stdin, DRIVE.id);
+    await tick();
+    expect(checked).toEqual(["dev-bot-mdden:gdrive"]);
+    expect(flat(lastFrame())).toContain("gdrive did not connect on this machine just now");
+    expect(lastFrame()).toMatch(/› gdrive\s+https/);
+    stdin.write(ESC);
+    await tick();
+    await saveFromRows(stdin);
+    expect(assembleConfig(done as unknown as Answers).agents["dev-bot-mdden"].connectors).toEqual({ gdrive: DRIVE });
+    expect(connectorCheckWarning("gdrive", true)).toBeNull();
+    expect(connectorCheckWarning("gdrive", null, "the harness could not be started")).toContain("could not be checked just now");
+  });
+
+  it("a listed connector is removed only on y, and the last one gone leaves no connectors key", async () => {
+    let done: Answers | null = null;
+    const { lastFrame, stdin } = render(configureScreen(menuPlan(accountAgent({ gdrive: DRIVE })), (a) => { done = a; }));
+    await tick();
+    await openConnectors(stdin);
+    expect(lastFrame()).toMatch(/› gdrive/);
+    stdin.write("\r");
+    await tick();
+    expect(lastFrame()).toContain("Remove gdrive from dev-bot-mdden? y to remove, any other key to keep it.");
+    stdin.write("n");
+    await tick();
+    expect(lastFrame()).toMatch(/› gdrive/);
+    stdin.write("\r");
+    await tick();
+    stdin.write("y");
+    await tick();
+    expect(lastFrame()).not.toMatch(/gdrive\s+https/);
+    stdin.write(ESC);
+    await tick();
+    expect(lastFrame()).toMatch(/Connectors\s+none/);
+    await saveFromRows(stdin);
+    expect(serializeConfig(assembleConfig(done as unknown as Answers))).not.toContain("connectors");
+  });
+
+  it("answers that hold connectors beside an API key lose the connectors, and say so", () => {
+    const account = agentDefaults("dev-bot-mdden", accountAgent({ gdrive: DRIVE }).agents["dev-bot-mdden"], cwd);
+    expect(withoutConnectorsForKey("dev-bot-mdden", account)).toEqual({ agent: account, warning: null });
+    const moved = withoutConnectorsForKey("dev-bot-mdden", { ...account, harnessVariable: "ANTHROPIC_API_KEY" });
+    expect(moved.agent).not.toHaveProperty("connectors");
+    expect(moved.warning).toContain("dev-bot-mdden's connector gdrive was removed");
+    expect(moved.warning).toContain("connectors need this machine's own Claude Code account");
+    // And the file never holds the pair, whatever the answers do.
+    const answers = answersFor([["dev-bot-mdden", "a-1"]]);
+    answers.agents[0] = { ...answers.agents[0], connectors: { gdrive: DRIVE } };
+    expect(serializeConfig(assembleConfig(answers))).not.toContain("connectors");
+  });
+
   it("177-S16: Esc goes back one level, and asks before leaving changes unsaved; only y leaves", async () => {
     let done: Answers | null = null;
     let unchanged = false;
@@ -1552,6 +1810,9 @@ describe("the command", () => {
     listDirectory: () => [],
     openKeyStore: async () => memoryKeyStore(),
     platform: "win32",
+
+    checkConnector: async () => null,
+
     ...over,
   });
 

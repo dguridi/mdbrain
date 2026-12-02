@@ -30,13 +30,20 @@
 // adds is a name: each session is named after its agent, so a sender listing its
 // peers can tell which bot it is addressing.
 //
-// **The session is also granted that one server's tools, and nothing else.**
-// Supplying a server and withholding permission to call it is the same as
-// supplying nothing: an unattended session has nobody to ask, so it stops at
-// its first tool call having spent real money and done no work. The grant is
-// therefore part of handing the server over rather than a permission policy —
-// it names the server this file supplied, and it cannot reach a server that was
-// not supplied.
+// **A connector the person named for this agent on this machine is granted, not
+// inherited.** Inheriting is receiving whatever the person's account happens to
+// hold, and nothing here does that: strict stays in every argv, and a
+// claude.ai connector reaches a session only as an entry this program wrote
+// into the agent's own MCP file because `config.json` names it for that agent.
+// The one connector that can never be named is markdownbrain.ai's own, which is
+// the person's connection to a brain; the schema refuses it.
+//
+// **The session is also granted the tools of every server it was supplied, and
+// nothing else.** Supplying a server and withholding permission to call it is
+// the same as supplying nothing: an unattended session has nobody to ask, so it
+// stops at its first tool call having spent real money and done no work. The
+// grant is therefore part of handing a server over rather than a permission
+// policy — it names every server this file supplied, and no other.
 //
 // **Everything the harness itself can do is decided by the permission mode, and
 // for an unattended session the mode is chosen for a room with nobody in it.**
@@ -63,7 +70,7 @@
 // process.
 
 import { MCP_SERVER_NAME, MCP_URL } from "../auth/project.ts";
-import type { HarnessId, Limits } from "../config/schema.ts";
+import type { Connectors, HarnessId, Limits } from "../config/schema.ts";
 import { readOutcome, type Outcome, type SessionEnd } from "./outcome.ts";
 import type { PathEnv } from "../config/paths.ts";
 import type { RecoveredUsage } from "./log.ts";
@@ -103,6 +110,16 @@ export interface Identity {
   agent: string;
   /** The per-agent MCP file, which names the connection key's variable. */
   mcpConfigPath: string;
+  /**
+   * The names of the connectors that file supplies beside the brain's server,
+   * in the order the configuration holds them.
+   *
+   * Required rather than optional, so a caller cannot build an identity without
+   * saying which servers its file holds: the grant is written from this list
+   * and the file from the entry it was read off, and an identity that left it
+   * out would be handed servers it may not call.
+   */
+  connectors: readonly string[];
   cwd: string;
   /**
    * The value for the harness's own credential, or null for the machine's own
@@ -164,7 +181,16 @@ export interface HarnessSpec {
    * at all differ per harness, and a store that wrote one shape for all of them
    * would be a Claude assumption with a general name on it.
    */
-  mcpConfigText(connectionKeyVariable: string): string;
+  mcpConfigText(connectionKeyVariable: string, connectors?: Connectors): string;
+  /**
+   * The names of the connectors a file of this harness's holds, or null when
+   * the text is not such a file.
+   *
+   * The grant is read off the file a session is pointed at, through this, so
+   * the servers granted are the servers that file supplies even when the file
+   * was rewritten after the configuration in hand was read.
+   */
+  connectorsIn(mcpConfigText: string): string[] | null;
   /**
    * The flags that say who a session is and what it may reach, in both modes.
    *
@@ -179,6 +205,18 @@ export interface HarnessSpec {
   build(input: Invocation): Spawnable;
   /** An attended session: the identity and its name, and deliberately nothing else. */
   buildInteractive(identity: Identity): Spawnable;
+  /**
+   * A session started only to learn which of its servers connected, and stopped
+   * as soon as it has said. Spreads the same identity as the other two, so what
+   * it reports is what a real session of this agent would be handed.
+   */
+  buildConnectorCheck(identity: Identity): Spawnable;
+  /**
+   * One line of a check's output read for the servers the session started with:
+   * each server's name and whether it connected, or null when the line is not
+   * the one that says.
+   */
+  readServerStates(line: string): ServerStates | null;
   readOutcome(end: SessionEnd): Outcome;
   /**
    * What an ended session spent, read from the harness's own record of it,
@@ -193,6 +231,19 @@ export interface HarnessSpec {
    * @returns the recovered usage, or null when nothing of the session was found
    */
   recoverUsage?(claim: string, from: Date, to: Date, env: PathEnv): Promise<RecoveredUsage | null>;
+}
+
+/** Whether each server a session started with connected, by the server's name. */
+export type ServerStates = ReadonlyMap<string, boolean>;
+
+/**
+ * The connectors a check did not find connected: named in the configuration and
+ * either absent from the session's server list or listed in any state but
+ * connected. A connector still starting counts, because a session that began
+ * its work at that moment would begin it without the connector.
+ */
+export function unconnected(connectors: readonly string[], states: ServerStates): string[] {
+  return connectors.filter((name) => states.get(name) !== true);
 }
 
 /**
@@ -254,20 +305,90 @@ export function credentialsCollide(spec: HarnessSpec, connectionKeyVariable: str
  * form the harness expands from its environment. The file is therefore not a
  * secret, which is what allows it to live under the config root.
  *
+ * **A connector is one more entry beside the brain's server**, of the type
+ * Claude Code uses for a claude.ai connector: its id on the account and its
+ * address, reached through the machine's own claude.ai login. That type is not
+ * in Claude Code's public documentation, so an update can stop it working with
+ * no warning — which is why `run` asks a session what connected before it
+ * claims any work for an agent that has one. With no connectors the text holds
+ * the brain's server and nothing else.
+ *
  * @param connectionKeyVariable the environment variable holding this agent's key
+ * @param connectors the agent's connectors by name; absent or empty is none
  * @returns the file's whole text, newline-terminated
  */
-export function claudeMcpConfigText(connectionKeyVariable: string): string {
-  const config = {
-    mcpServers: {
-      [MCP_SERVER_NAME]: {
-        type: "http",
-        url: MCP_URL,
-        headers: { Authorization: `Bearer \${${connectionKeyVariable}}` },
-      },
+export function claudeMcpConfigText(connectionKeyVariable: string, connectors: Connectors = {}): string {
+  const mcpServers: Record<string, unknown> = {
+    [MCP_SERVER_NAME]: {
+      type: "http",
+      url: MCP_URL,
+      headers: { Authorization: `Bearer \${${connectionKeyVariable}}` },
     },
   };
-  return `${JSON.stringify(config, null, 2)}\n`;
+  for (const [name, connector] of Object.entries(connectors)) {
+    // The schema refuses a connector under the brain server's name. This is the
+    // second lock: a caller that reached here another way cannot replace the
+    // agent's identity with somebody's connector.
+    if (name === MCP_SERVER_NAME) continue;
+    mcpServers[name] = { type: "claudeai-proxy", url: connector.url, id: connector.id };
+  }
+  return `${JSON.stringify({ mcpServers }, null, 2)}\n`;
+}
+
+/**
+ * The connectors a Claude Code MCP file holds: its `claudeai-proxy` entries,
+ * by name, in the file's order.
+ *
+ * **Only that type, and never the brain's own name.** A server of another kind
+ * that somebody wrote into the file by hand is still loaded by the harness,
+ * but it is not something a person named as a connector in `config.json`, so
+ * it is left to the permission mode like any tool the runner did not supply.
+ *
+ * @returns the names, or null when the text is not a readable MCP file
+ */
+export function claudeConnectorsIn(mcpConfigText: string): string[] | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(mcpConfigText);
+  } catch {
+    return null;
+  }
+  const servers = typeof value === "object" && value !== null ? (value as Record<string, unknown>).mcpServers : null;
+  if (typeof servers !== "object" || servers === null || Array.isArray(servers)) return null;
+  return Object.entries(servers as Record<string, unknown>)
+    .filter(([name, entry]) => name !== MCP_SERVER_NAME && typeof entry === "object" && entry !== null && (entry as Record<string, unknown>).type === "claudeai-proxy")
+    .map(([name]) => name);
+}
+
+/**
+ * The line of a Claude Code `stream-json` session that lists its servers.
+ *
+ * The first `system` event of subtype `init` carries `mcp_servers`, each with a
+ * name and a status, and it is written once every server has connected or
+ * failed and before the first request to the model — so a reader that stops the
+ * session on it has spent nothing. Measured on Claude Code 2.1.333: a working
+ * connector reads `connected`, one whose id the account does not hold reads
+ * `failed`.
+ *
+ * @returns the servers by name, or null when this is not that line
+ */
+export function claudeServerStates(line: string): ServerStates | null {
+  let event: unknown;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (typeof event !== "object" || event === null) return null;
+  const { type, subtype, mcp_servers: servers } = event as Record<string, unknown>;
+  if (type !== "system" || subtype !== "init" || !Array.isArray(servers)) return null;
+  const states = new Map<string, boolean>();
+  for (const server of servers) {
+    if (typeof server !== "object" || server === null) continue;
+    const { name, status } = server as Record<string, unknown>;
+    if (typeof name === "string") states.set(name, status === "connected");
+  }
+  return states;
 }
 
 /** Claude Code, the one harness this build has. */
@@ -275,6 +396,7 @@ export const claudeHarness: HarnessSpec = {
   id: "claude",
   credentialVariable: "ANTHROPIC_API_KEY",
   mcpConfigText: claudeMcpConfigText,
+  connectorsIn: claudeConnectorsIn,
 
   identityArgs(identity) {
     return [
@@ -297,15 +419,27 @@ export const claudeHarness: HarnessSpec = {
       // person to approve a tool, so an unattended session that needs one stops
       // and says so, having spent real money and done nothing.
       //
-      // **This grants exactly the server the line above supplied and nothing
-      // else** — the name is the key `store.ts` writes, and `--strict-mcp-config`
-      // means no other configured server is loaded to be caught by it. It is
-      // kept even though the mode below would send these calls to a classifier
-      // that would very likely approve them: an allow rule is decided before the
-      // classifier is consulted, so this is one fewer round trip per call and
-      // one fewer judgement to be surprised by.
+      // **This grants exactly the servers the file above supplies and nothing
+      // else** — the brain's, under the key `store.ts` writes, and then each
+      // connector the configuration names for this agent, by the name the file
+      // gives it. `--strict-mcp-config` means no other configured server is
+      // loaded to be caught by it. The brain's grant is kept even though the mode
+      // below would send these calls to a classifier that would very likely
+      // approve them: an allow rule is decided before the classifier is
+      // consulted, so this is one fewer round trip per call and one fewer
+      // judgement to be surprised by.
+      //
+      // **A connector's whole prefix is granted, writes included.** That is a
+      // decision rather than a default: naming a connector for an agent is the
+      // whole of the choice, and there is no read-only form of it. So an agent
+      // given a document store can create and change files there without the
+      // classifier being asked.
+      //
+      // Each name is its own argument, which is the form the flag takes for
+      // several; the flag after them ends the list.
       "--allowedTools",
       `mcp__${MCP_SERVER_NAME}`,
+      ...identity.connectors.filter((name) => name !== MCP_SERVER_NAME).map((name) => `mcp__${name}`),
       // **`auto` rather than `acceptEdits`, because the runner's whole purpose
       // is work nobody is watching.** `acceptEdits` auto-approves reads, edits
       // in the working directory and a handful of filesystem commands; every
@@ -410,6 +544,33 @@ export const claudeHarness: HarnessSpec = {
       env: childEnvironment(identity, claudeHarness.credentialVariable),
     };
   },
+
+  buildConnectorCheck(identity) {
+    return {
+      command: "claude",
+      args: [
+        // A session needs something to be asked before it will start, and this
+        // one is stopped before the question is sent. The words are for the
+        // case where the stop is late: an answer of one word costs the least.
+        "-p",
+        "Reply with the single word ok.",
+        ...claudeHarness.identityArgs(identity),
+        // `stream-json` because its first event lists the servers and how each
+        // one stands; the single result object `json` prints says nothing about
+        // them. `--verbose` is what the harness requires beside it under `-p`.
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        // Nothing of this session is worth keeping, and a transcript written for
+        // it would sit in the agent's list of sessions to resume, one more for
+        // every start of the runner.
+        "--no-session-persistence",
+      ],
+      env: childEnvironment(identity, claudeHarness.credentialVariable),
+    };
+  },
+
+  readServerStates: claudeServerStates,
 
   readOutcome,
 

@@ -27,6 +27,8 @@ const identity = (over: Partial<NewIdentity> = {}): NewIdentity => ({
   session: { kind: "new", id: "3f2a0000-0000-4000-8000-000000000000" },
   agent: "dev-bot-mdden",
   mcpConfigPath: "/cfg/mcp/dev-bot-mdden.json",
+
+  connectors: [],
   cwd,
   harnessCredential: "sk-live",
   connectionKeyVariable: "MDBRAIN_KEY_DEV_BOT_MDDEN",
@@ -90,6 +92,9 @@ function harness(over: Partial<AsDeps> = {}) {
     },
     newSessionId: () => "9a7b0000-0000-4000-8000-000000000001",
     checkKey: () => Promise.resolve({ kind: "accepted", brains: ["markdown brain"] }),
+    // No file, so the grant falls back to the entry. Stood in so that no case
+    // here reads the MCP files of whoever is running the suite.
+    readMcpFile: () => Promise.resolve(null),
     ...over,
   };
   return { deps, context, captured };
@@ -353,6 +358,8 @@ describe("as: startup and the refusals", () => {
         session: { kind: "new", id: "9a7b0000-0000-4000-8000-000000000001" },
         agent: "dev-bot-mdden",
         mcpConfigPath: mcpConfigPath("dev-bot-mdden"),
+
+        connectors: [],
         cwd,
         harnessCredential: "sk-live",
         connectionKeyVariable: "MDBRAIN_KEY_DEV_BOT_MDDEN",
@@ -482,7 +489,26 @@ describe("as: it writes nothing", () => {
     }
   });
 
-  it("125-S15: the command takes only loadConfig and mcpConfigPath from the config store, and no log at all", () => {
+  it("471-S11: through the command, the session is granted the connectors its agent's own MCP file holds", async () => {
+    const asked: string[] = [];
+    const { deps, context, captured } = harness({
+      readMcpFile: (path) => {
+        asked.push(path);
+        return Promise.resolve(
+          claudeHarness.mcpConfigText("MDBRAIN_KEY_DEV_BOT_MDDEN", { gdrive: { id: "mcpsrv_drive", url: "https://drivemcp.googleapis.com/mcp/v1" } }),
+        );
+      },
+    });
+    expect(await runAs(deps, context)).toBe(0);
+    const args = captured.started[0].args;
+    // The entry names no connector and the file holds one: the file is what the
+    // session is pointed at, so the file is what decides the grant.
+    expect(asked).toEqual([mcpConfigPath("dev-bot-mdden")]);
+    expect(args.slice(args.indexOf("--allowedTools") + 1, args.indexOf("--permission-mode"))).toEqual(["mcp__markdownbrain", "mcp__gdrive"]);
+    expect(args[args.indexOf("--mcp-config") + 1]).toBe(mcpConfigPath("dev-bot-mdden"));
+  });
+
+  it("125-S15: the command takes only reads from the config store, and no log at all", () => {
     const source = readFileSync(fileURLToPath(new URL("../src/commands/as.ts", import.meta.url)), "utf8");
     const storeImport = /import\s*\{([^}]*)\}\s*from\s*"\.\.\/config\/store\.ts"/.exec(source);
     expect(storeImport).not.toBeNull();
@@ -491,7 +517,9 @@ describe("as: it writes nothing", () => {
       .map((name) => name.trim())
       .filter(Boolean)
       .sort();
-    expect(taken).toEqual(["loadConfig", "mcpConfigPath"]);
+    // Four reads: the config, where an agent's MCP file is, that file's text,
+    // and which connectors the text holds.
+    expect(taken).toEqual(["loadConfig", "mcpConfigPath", "readMcpText", "suppliedConnectors"]);
     expect(source).not.toContain("syncMcpConfigs");
     expect(source).not.toContain("writeMcpConfig");
     // Ruling 5, held as a source assertion for the same reason: the behavioural

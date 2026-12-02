@@ -43,6 +43,13 @@
 // configured gets. **Neither asks about limits on the way**: an agent starts with
 // none, and the one row that sets them is on the menu, where a person goes once
 // they have seen a session run.
+//
+// **Connectors are a menu row too, and never a question on the walk.** Most
+// agents have none. The row is offered only for an agent that pays with the
+// machine's own account, because a connector is reached through that account's
+// login; and each of the three things asked when adding one is judged by the
+// rule the config file itself is read with, so what the screen accepts is what
+// the file will hold.
 
 import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from "node:path";
 import type { Agent, Membership, Organization } from "../auth/api.ts";
@@ -51,13 +58,20 @@ import type { Retirement } from "../agents/retire.ts";
 import {
   CONFIG_VERSION,
   SESSION_CAP_HARD_MAX,
+  connectorIdProblem,
+  connectorNameProblem,
+  connectorNames,
+  connectorUrlProblem,
   durationMs,
   hasLimits,
   isVariableName,
   looksLikeSecret,
   newAgentMap,
+  newConnectorMap,
   type AgentEntry,
   type Config,
+  type Connector,
+  type Connectors,
   type Limits,
 } from "../config/schema.ts";
 
@@ -473,6 +487,11 @@ export interface AgentDefaults {
    * would be two places a person could say two different things.
    */
   pollsWork: boolean;
+  /**
+   * The claude.ai connectors named for this agent. Absent is none, and it is
+   * only ever set for an agent that pays with the machine's own account.
+   */
+  connectors?: Connectors;
 }
 
 /**
@@ -492,7 +511,13 @@ export function agentDefaults(
   // `null` is a real answer here and `undefined` is *not answered yet*, so the
   // draft's value is taken on presence rather than on truthiness.
   const harnessFromExisting = existing ? existing.env.harness : HARNESS_CREDENTIAL_VARIABLE;
+  // On presence, like the harness variable: a draft that removed the last
+  // connector says so with an empty object, and falling through that to the
+  // config would put back the connector a person had just taken away.
+  const connectors = draft?.connectors !== undefined ? draft.connectors : existing?.connectors;
   return {
+    // Only when there is one, so an agent with none carries no `connectors` key.
+    ...(connectors !== undefined && Object.keys(connectors).length > 0 ? { connectors } : {}),
     cwd: draft?.cwd ?? existing?.cwd ?? currentDirectory,
     harnessVariable: draft?.harnessVariable !== undefined ? draft.harnessVariable : harnessFromExisting,
     connectionKeyVariable: existing?.env.connectionKey ?? connectionKeyVariableFor(agentName),
@@ -516,6 +541,8 @@ export interface DraftAgent {
   cwd?: string;
   harnessVariable?: string | null;
   limits?: Limits;
+  /** The connectors as last answered. **An empty object is an answer**: every one was removed. */
+  connectors?: Connectors;
 }
 
 /**
@@ -579,6 +606,8 @@ export function parseDraft(text: string): ConfigureDraft | null {
       // A draft's old `bounds` is read past, as the config's is.
       const limits = readDraftLimits(e.limits);
       if (limits) agent.limits = limits;
+      const connectors = readDraftConnectors(e.connectors);
+      if (connectors) agent.connectors = connectors;
       agents[id] = agent;
     }
   }
@@ -599,6 +628,26 @@ function readDraftLimits(v: unknown): Limits | null {
   if (typeof raw.maxBudgetUsd === "number" && raw.maxBudgetUsd > 0) limits.maxBudgetUsd = raw.maxBudgetUsd;
   if (typeof raw.wallClock === "string" && durationMs(raw.wallClock) !== null) limits.wallClock = raw.wallClock;
   return limits;
+}
+
+/**
+ * A draft's connectors, or null when it holds none it can offer.
+ *
+ * Tolerant like the rest of the draft, and all or nothing: one connector the
+ * file's own rules would refuse discards the lot, since a draft is offered as
+ * what a person answered and half of an answer is a different answer.
+ */
+function readDraftConnectors(v: unknown): Connectors | null {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return null;
+  const connectors = newConnectorMap();
+  for (const [name, entry] of Object.entries(v as Record<string, unknown>)) {
+    if (typeof entry !== "object" || entry === null) return null;
+    const { id, url } = entry as Record<string, unknown>;
+    if (typeof id !== "string" || typeof url !== "string") return null;
+    if (connectorNameProblem(name) !== null || connectorIdProblem(id) !== null || connectorUrlProblem(url) !== null) return null;
+    connectors[name] = { id, url };
+  }
+  return connectors;
 }
 
 /**
@@ -727,8 +776,117 @@ export function limitsLabel(limits: Limits): string {
   return parts.join(" · ");
 }
 
+/**
+ * A connector's name as typed: the schema's own rule, and not one the agent
+ * already has. The name becomes the server's name in a session, so a second
+ * connector under it would replace the first.
+ *
+ * @param taken the names the agent's connectors already have
+ */
+export function judgeConnectorName(input: string, taken: readonly string[]): Judgement<string> {
+  const name = input.trim();
+  if (name === "") return { ok: false, problem: "A name is needed: it is what the connector's tools are called by in a session." };
+  const problem = connectorNameProblem(name);
+  if (problem !== null) return { ok: false, problem };
+  if (taken.includes(name)) return { ok: false, problem: `This agent already has a connector called ${name}.` };
+  return { ok: true, value: name };
+}
+
+/** A connector's address as typed, by the schema's own rule. */
+export function judgeConnectorUrl(input: string): Judgement<string> {
+  const url = input.trim();
+  const problem = connectorUrlProblem(url);
+  return problem === null ? { ok: true, value: url } : { ok: false, problem };
+}
+
+/** A connector's id as typed, by the schema's own rule. */
+export function judgeConnectorId(input: string): Judgement<string> {
+  const id = input.trim();
+  const problem = connectorIdProblem(id);
+  return problem === null ? { ok: true, value: id } : { ok: false, problem };
+}
+
+/**
+ * Where a connector's id is found, said beside the question that asks for it.
+ *
+ * No command prints the id, so the screen has to say where it is. The words on
+ * the log line are Claude Code's own and may change with it; the prefix is what
+ * to look for if they do.
+ */
+export const CONNECTOR_ID_HELP =
+  'Run `claude --debug-file <path>` once in any directory, quit, and search the file for "claude.ai proxy transport". The line names the id, starting mcpsrv_.';
+
+/** What naming a connector grants, said where connectors are listed. */
+export const CONNECTOR_GRANT_NOTE = "Every tool of a connector named here is pre-approved for this agent, writes included.";
+
+/** An agent's connectors in the words the menu uses: `none`, or their names. */
+export function connectorsLabel(agent: { connectors?: Connectors }): string {
+  const names = connectorNames(agent);
+  return names.length === 0 ? "none" : names.join(", ");
+}
+
+/** The agent with one more connector, after the ones it has. */
+export function withConnector<T extends { connectors?: Connectors }>(agent: T, name: string, connector: Connector): T {
+  const connectors = newConnectorMap();
+  for (const [held, value] of Object.entries(agent.connectors ?? {})) connectors[held] = value;
+  connectors[name] = connector;
+  return { ...agent, connectors };
+}
+
+/**
+ * The agent without one connector — or without the field at all once the last
+ * has gone, so an agent with none is the same value as one that never had any.
+ */
+export function withoutConnector<T extends { connectors?: Connectors }>(agent: T, name: string): T {
+  const connectors = newConnectorMap();
+  for (const [held, value] of Object.entries(agent.connectors ?? {})) if (held !== name) connectors[held] = value;
+  const { connectors: _dropped, ...rest } = agent;
+  return (Object.keys(connectors).length === 0 ? rest : { ...rest, connectors }) as T;
+}
+
+/**
+ * An agent's answers with its connectors taken off when it pays with an API
+ * key, and the sentence saying so — or the answers untouched and null.
+ *
+ * The file refuses connectors beside an API key, so answers that hold both
+ * cannot be written as they stand. Taking the connectors off is the only
+ * repair, and it is never done in silence: a person who changed how an agent
+ * is paid for did not ask to change what it can reach.
+ */
+export function withoutConnectorsForKey<T extends { harnessVariable: string | null; connectors?: Connectors }>(
+  agentName: string,
+  agent: T,
+): { agent: T; warning: string | null } {
+  const names = connectorNames(agent);
+  if (agent.harnessVariable === null || names.length === 0) return { agent, warning: null };
+  const { connectors: _removed, ...rest } = agent;
+  return {
+    agent: rest as T,
+    warning: `${agentName}'s ${names.length === 1 ? "connector" : "connectors"} ${names.join(", ")} ${names.length === 1 ? "was" : "were"} removed: connectors need this machine's own Claude Code account, and it now pays with an API key.`,
+  };
+}
+
+/**
+ * What to say when a connector just added did not connect on this machine, or
+ * null when it did.
+ *
+ * **A warning and never a refusal**: the connector is kept, because it may be
+ * signed in on the machine `run` is started on later, and `run` holds the
+ * agent itself when it is not.
+ *
+ * @param connected whether the check found it connected, or null when the check got no answer
+ * @param reason which silence it was, when there was no answer
+ */
+export function connectorCheckWarning(name: string, connected: boolean | null, reason = ""): string | null {
+  if (connected === true) return null;
+  const kept = `It is kept, and mdbrain run holds the agent until it connects: open \`claude\` and check that the connector is signed in.`;
+  return connected === false
+    ? `${name} did not connect on this machine just now. ${kept}`
+    : `${name} could not be checked just now (${reason}). ${kept}`;
+}
+
 /** Which setting a menu row edits. */
-export type AgentRowKind = "cwd" | "harness" | "variable" | "polls" | "limits";
+export type AgentRowKind = "cwd" | "harness" | "variable" | "polls" | "limits" | "connectors";
 
 /** One row of an agent's settings on the menu, with the value it holds now. */
 export interface AgentRow {
@@ -744,7 +902,9 @@ export interface AgentRow {
  * variable* only for an agent paid for by a key, and *Limits* only for one that
  * polls, because a limit bounds an unattended session and an identity-only agent
  * never has one. *Limits* is one row however many limits there are, so setting
- * them is at most one question.
+ * them is at most one question. *Connectors* only for an agent that pays with
+ * the machine's own account, since a connector is reached through that login
+ * and the file refuses one on an agent paid for by a key.
  */
 export function agentRows(agent: AgentDefaults): AgentRow[] {
   const rows: AgentRow[] = [
@@ -758,6 +918,7 @@ export function agentRows(agent: AgentDefaults): AgentRow[] {
   if (agent.harnessVariable !== null) rows.push({ kind: "variable", label: "Key variable", value: agent.harnessVariable });
   rows.push({ kind: "polls", label: "Polls for work", value: agent.pollsWork ? "yes" : "no, identity only" });
   if (agent.pollsWork) rows.push({ kind: "limits", label: "Limits", value: limitsLabel(agent.limits) });
+  if (agent.harnessVariable === null) rows.push({ kind: "connectors", label: "Connectors", value: connectorsLabel(agent) });
   return rows;
 }
 
@@ -832,6 +993,9 @@ export function assembleConfig(answers: Answers): Config {
       cwd: a.cwd,
       env: { harness: a.harnessVariable, connectionKey: a.connectionKeyVariable },
       limits: a.limits,
+      // Never beside an API key, whatever the answers hold: the file refuses
+      // that pair, and what this writes must always read back.
+      ...(a.harnessVariable === null && connectorNames(a).length > 0 ? { connectors: a.connectors } : {}),
     };
   }
   return { version: CONFIG_VERSION, sessionsPerHour: answers.sessionsPerHour, agents };
@@ -861,6 +1025,8 @@ export function countChanges(before: Config | null, after: Config): number {
     if (old.entry.env.harness !== entry.env.harness) changes += 1;
     if (old.entry.pollsWork !== entry.pollsWork) changes += 1;
     if (limitsLabel(old.entry.limits) !== limitsLabel(entry.limits)) changes += 1;
+    // One row, so one change, however many connectors were added or removed.
+    if (JSON.stringify(old.entry.connectors ?? {}) !== JSON.stringify(entry.connectors ?? {})) changes += 1;
   }
   for (const id of was.keys()) if (!seen.has(id)) changes += 1;
   if ((before?.sessionsPerHour ?? null) !== after.sessionsPerHour) changes += 1;
@@ -934,6 +1100,12 @@ export function summaryLines(
     lines.push(`    ${harnessSentence(entry)}`);
     lines.push(`    ${connectionKeyLine(keys[name], entry.env.connectionKey, name)}`);
     if (report.mcpPaths[name]) lines.push(`    workspace connection ${report.mcpPaths[name]}`);
+    // Said only for an agent that has one, with what naming it granted: this is
+    // the one line that tells a person an agent can write somewhere beyond the
+    // brain without being asked.
+    if (connectorNames(entry).length > 0) {
+      lines.push(`    connectors ${connectorNames(entry).join(", ")}: every tool of each is pre-approved, writes included`);
+    }
     // Said for both answers rather than only for the unusual one. The two
     // entries are identical in the file but for one field, so a summary that
     // marked only the identity-only ones would leave a reader checking the

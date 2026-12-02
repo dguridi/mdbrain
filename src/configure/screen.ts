@@ -24,7 +24,9 @@
 // and then a menu: each agent with its summary, then *Add or remove agents…*,
 // *Sessions an hour* and *Save and leave*. An agent opens onto its rows, and a
 // row is edited with the walk's own question and judge, so no setting is
-// defined twice. ↑/↓ move, Enter opens, Esc goes back one level — the keys
+// defined twice. *Connectors* is the one row with a list behind it: the agent's
+// connectors, each removable, and *Add a connector…*, which asks a name, an
+// address and an id in turn. ↑/↓ move, Enter opens, Esc goes back one level — the keys
 // `mdbrain agents` uses — and Esc at the top asks before losing changes.
 //
 // **Three things about how it looks, which are requirements rather than taste.**
@@ -46,17 +48,25 @@ import {
   assembleConfig,
   changesLabel,
   completePath,
+  CONNECTOR_GRANT_NOTE,
+  CONNECTOR_ID_HELP,
   countChanges,
   DRAFT_VERSION,
   HARNESS_CREDENTIAL_VARIABLE,
   judgeBudget,
   judgeCeiling,
+  judgeConnectorId,
+  judgeConnectorName,
+  judgeConnectorUrl,
   judgeCwd,
   judgeDuration,
   judgeSelection,
   judgeVariable,
   GONE_FROM_ROSTER,
   pollingChoices,
+  withConnector,
+  withoutConnector,
+  withoutConnectorsForKey,
   type AgentChoices,
   type AgentDefaults,
   type AgentRowKind,
@@ -67,7 +77,7 @@ import {
   type RecreatedEntry,
   type RenamedEntry,
 } from "./questions.ts";
-import { SESSION_CAP_HARD_MAX, type Config, type Limits } from "../config/schema.ts";
+import { connectorNames, SESSION_CAP_HARD_MAX, type Config, type Connector, type Limits } from "../config/schema.ts";
 import { NO_LIMIT_NOTE_MS } from "../run/loop.ts";
 
 /** Everything the screen needs to ask, gathered before it is drawn. */
@@ -99,6 +109,15 @@ export interface ScreenPlan {
    * the menu unchanged.
    */
   pending?: number;
+  /**
+   * Asks the harness whether a connector just added connects on this machine,
+   * and answers the warning to show, or null when it does.
+   *
+   * Handed in because it starts a process, and the screen decides nothing and
+   * starts nothing. The connector is kept whatever this answers: it only warns.
+   * Absent, nothing is checked.
+   */
+  checkConnector?: (agent: { name: string; cwd: string; connectionKeyVariable: string }, name: string, connector: Connector) => Promise<string | null>;
 }
 
 /**
@@ -234,6 +253,17 @@ type Phase =
   | { kind: "polls"; index: number; cursor: number }
   /** The limits screen: the budget, then the wall clock, both blank for none. */
   | { kind: "limits"; index: number; cursor: number; field: "budget" | "wallClock"; budget?: number | null }
+  /** The agent's connectors and *Add a connector…*. `at` is the cursor within that list. */
+  | { kind: "connectors"; index: number; cursor: number; at: number }
+  /** A connector being added, one field at a time; the answers so far ride along. */
+  | { kind: "connector"; index: number; cursor: number; field: "name" | "url" | "id"; name?: string; url?: string }
+  /** Whether a listed connector is removed: only `y` removes. */
+  | { kind: "disconnect"; index: number; cursor: number; name: string }
+  /**
+   * Whether an agent with connectors really moves to an API key, which removes
+   * them: only `y` goes on, to the question naming the key's variable.
+   */
+  | { kind: "unconnect"; index: number; cursor: number; pending: AgentAnswer }
   /** Esc at the top with unsaved changes: only `y` leaves. */
   | { kind: "leave" };
 
@@ -505,14 +535,17 @@ function ConfigureScreen({
     const { index, question } = state.phase;
     const q = AGENT_QUESTIONS[question];
     if (q.kind !== "choice") return;
-    const current = q.write(state.current, value);
+    // An agent taken off the menu and marked again is asked these questions
+    // with its configured connectors still on it, and answering *an API key*
+    // here would otherwise drop them with nothing said.
+    const { agent: current, warning } = withoutConnectorsForKey(nameOf(state.chosen[index]), q.write(state.current, value));
     const following = nextQuestion(current, question);
     if (following !== null) {
-      const moved = { ...state, current, phase: { kind: "agent" as const, index, question: following }, problem: null, warning: null };
+      const moved = { ...state, current, phase: { kind: "agent" as const, index, question: following }, problem: null, warning };
       advance(offer(moved, readOf(AGENT_QUESTIONS[following], current)));
       return;
     }
-    advance(afterAgent({ ...state, warning: null }, index, current));
+    advance(afterAgent({ ...state, warning }, index, current));
   };
 
   /** One agent's answers replaced, and the menu back at that agent's rows. */
@@ -528,6 +561,7 @@ function ConfigureScreen({
     if (!row) return;
     const cleared = { ...s, problem: null, warning: null };
     if (row.kind === "polls") return setState({ ...cleared, phase: { kind: "polls", index, cursor } });
+    if (row.kind === "connectors") return setState({ ...cleared, phase: { kind: "connectors", index, cursor, at: 0 } });
     if (row.kind === "limits") {
       const budget = agent.limits.maxBudgetUsd;
       return setState(offer({ ...cleared, phase: { kind: "limits", index, cursor, field: "budget" } }, budget === undefined ? "" : String(budget)));
@@ -563,6 +597,14 @@ function ConfigureScreen({
     // the variable is answered, so the variable's judge always runs on what is
     // saved and Esc means what its footer says.
     if (question === HARNESS_QUESTION && agent.harnessVariable === null && written.harnessVariable !== null) {
+      // An agent paid for by a key cannot hold connectors, so moving to one
+      // removes them. That is asked before it happens rather than done on the
+      // way past: a person changing how an agent is paid for did not ask to
+      // change what it can reach.
+      if (connectorNames(agent).length > 0) {
+        setState({ ...state, phase: { kind: "unconnect", index, cursor, pending: written }, problem: null, warning: null });
+        return;
+      }
       const phase: Phase = { kind: "edit", index, question: VARIABLE_QUESTION, cursor: cursor + 1, pending: written };
       setState(offer({ ...state, phase, problem: null, warning: null }, readOf(AGENT_QUESTIONS[VARIABLE_QUESTION], written)));
       return;
@@ -587,6 +629,48 @@ function ConfigureScreen({
     if (phase.budget !== null && phase.budget !== undefined) limits.maxBudgetUsd = phase.budget;
     if (judged.value !== null) limits.wallClock = judged.value;
     advance(replaceAgent(state, phase.index, phase.cursor, { ...agent, limits }));
+  };
+
+  /** One agent's answers replaced, and the screen left on its list of connectors. */
+  const replaceConnectors = (s: State, index: number, cursor: number, agent: AgentAnswer, at: number): State => {
+    const agents = s.agents.map((a, i) => (i === index ? agent : a));
+    return { ...withAgents(s, agents), phase: { kind: "connectors", index, cursor, at }, problem: null, warning: null };
+  };
+
+  /**
+   * One answer of the three a new connector is asked for. A refusal keeps what
+   * was typed; the last answer adds the connector and goes back to the list.
+   */
+  const answerConnector = (raw: string) => {
+    if (state.phase.kind !== "connector") return;
+    const phase = state.phase;
+    const agent = state.agents[phase.index];
+    if (phase.field === "name") {
+      const judged = judgeConnectorName(raw, connectorNames(agent));
+      if (!judged.ok) return setState(offer({ ...state, problem: judged.problem }, raw));
+      return setState(offer({ ...state, problem: null, phase: { ...phase, field: "url", name: judged.value } }, ""));
+    }
+    if (phase.field === "url") {
+      const judged = judgeConnectorUrl(raw);
+      if (!judged.ok) return setState(offer({ ...state, problem: judged.problem }, raw));
+      return setState(offer({ ...state, problem: null, phase: { ...phase, field: "id", url: judged.value } }, ""));
+    }
+    const judged = judgeConnectorId(raw);
+    if (!judged.ok) return setState(offer({ ...state, problem: judged.problem }, raw));
+    const name = phase.name!;
+    const connector: Connector = { id: judged.value, url: phase.url! };
+    const added = withConnector(agent, name, connector);
+    advance(replaceConnectors(state, phase.index, phase.cursor, added, connectorNames(added).length - 1));
+    // Asked after the connector is kept, and it only ever adds a warning: a
+    // connector that does not connect here may be signed in on the machine the
+    // runner is started on. Written over whatever state is current when the
+    // answer arrives, since the person may have moved on by then.
+    void plan
+      .checkConnector?.({ name: agent.name, cwd: agent.cwd, connectionKeyVariable: agent.connectionKeyVariable }, name, connector)
+      .then((warning) => {
+        if (warning !== null) setState((s) => ({ ...s, warning }));
+      })
+      .catch(() => {});
   };
 
   /** The answers as they stand, which is what *Save and leave* hands back. */
@@ -668,9 +752,44 @@ function ConfigureScreen({
       if (key.return) openRow(state, phase.index, phase.cursor);
       return;
     }
+    if (phase.kind === "connectors") {
+      const agent = state.agents[phase.index];
+      const names = connectorNames(agent);
+      // The connectors, then the row that adds one.
+      if (key.upArrow) return setState({ ...state, phase: { ...phase, at: Math.max(0, phase.at - 1) } });
+      if (key.downArrow) return setState({ ...state, phase: { ...phase, at: Math.min(names.length, phase.at + 1) } });
+      if (key.escape) return setState({ ...state, phase: { kind: "rows", index: phase.index, cursor: phase.cursor }, problem: null, warning: null });
+      if (!key.return) return;
+      if (phase.at < names.length) {
+        return setState({ ...state, phase: { kind: "disconnect", index: phase.index, cursor: phase.cursor, name: names[phase.at] }, problem: null, warning: null });
+      }
+      return setState(offer({ ...state, phase: { kind: "connector", index: phase.index, cursor: phase.cursor, field: "name" }, problem: null, warning: null }, ""));
+    }
+    if (phase.kind === "disconnect") {
+      // Only `y` removes, and every other key keeps it, as with every other
+      // question here that loses something.
+      const agent = state.agents[phase.index];
+      if (input === "y" && !key.ctrl) return advance(replaceConnectors(state, phase.index, phase.cursor, withoutConnector(agent, phase.name), 0));
+      return setState({ ...state, phase: { kind: "connectors", index: phase.index, cursor: phase.cursor, at: Math.max(0, connectorNames(agent).indexOf(phase.name)) } });
+    }
+    if (phase.kind === "unconnect") {
+      if (input === "y" && !key.ctrl) {
+        // On to naming the key's variable, as the same answer does for an agent
+        // with no connectors; the switch and the removal are both still held,
+        // and kept only once the variable is answered.
+        const { connectors: _removed, ...without } = phase.pending;
+        const next: Phase = { kind: "edit", index: phase.index, question: VARIABLE_QUESTION, cursor: phase.cursor + 1, pending: without };
+        return setState(offer({ ...state, phase: next, problem: null, warning: null }, readOf(AGENT_QUESTIONS[VARIABLE_QUESTION], without)));
+      }
+      return setState({ ...state, phase: { kind: "rows", index: phase.index, cursor: phase.cursor }, problem: null, warning: null });
+    }
     // Inside a field or a choice, only Esc is read here: it goes back to the
     // agent's rows — or, for the ceiling, to the menu — and keeps nothing typed.
     if (!key.escape) return;
+    if (phase.kind === "connector") {
+      const at = connectorNames(state.agents[phase.index]).length;
+      return setState({ ...state, phase: { kind: "connectors", index: phase.index, cursor: phase.cursor, at }, problem: null, warning: null });
+    }
     if (phase.kind === "edit" || phase.kind === "polls" || phase.kind === "limits") {
       // A held switch was never kept, so the variable's row it would have added
       // is not there to go back to; the cursor returns to *Pays with*.
@@ -683,7 +802,9 @@ function ConfigureScreen({
 
   const menuKeysActive =
     state.mode === "menu" &&
-    ["menu", "rows", "edit", "polls", "limits", "leave", "ceiling", "agents", "pollers", "agent"].includes(state.phase.kind);
+    ["menu", "rows", "edit", "polls", "limits", "leave", "ceiling", "agents", "pollers", "agent", "connectors", "connector", "disconnect", "unconnect"].includes(
+      state.phase.kind,
+    );
   useInput(onMenuKey, { isActive: menuKeysActive });
 
   /**
@@ -699,10 +820,12 @@ function ConfigureScreen({
    */
   const draftOf = (s: State): ConfigureDraft => {
     const agents: Record<string, DraftAgent> = { ...(plan.draft?.agents ?? {}) };
-    for (const a of s.agents) agents[a.id] = { id: a.id, cwd: a.cwd, harnessVariable: a.harnessVariable, limits: a.limits };
+    // The connectors always, an empty object for none: a draft is laid over the
+    // config, so leaving the key out would put a removed connector back.
+    for (const a of s.agents) agents[a.id] = { id: a.id, cwd: a.cwd, harnessVariable: a.harnessVariable, limits: a.limits, connectors: a.connectors ?? {} };
     if (s.phase.kind === "agent" && s.current) {
       const id = s.chosen[s.phase.index];
-      agents[id] = { id, cwd: s.current.cwd, harnessVariable: s.current.harnessVariable, limits: s.current.limits };
+      agents[id] = { id, cwd: s.current.cwd, harnessVariable: s.current.harnessVariable, limits: s.current.limits, connectors: s.current.connectors ?? {} };
     }
     const draft: ConfigureDraft = {
       version: DRAFT_VERSION,
@@ -987,6 +1110,59 @@ function ConfigureScreen({
       h(Text, null, prompt),
       field(`limits-${phase.field}-${state.attempt}`, state, onTyped, editLimit),
       h(Text, { key: "keys", dimColor: true }, "Esc goes back without changing them"),
+    );
+  } else if (phase.kind === "connectors") {
+    const agent = state.agents[phase.index];
+    const held = Object.entries(agent.connectors ?? {});
+    const width = Math.max("Add a connector…".length, ...held.map(([name]) => name.length));
+    const mark = (i: number) => (phase.at === i ? "›" : " ");
+    question = h(
+      Box,
+      { flexDirection: "column" },
+      h(Text, { bold: true }, `${agent.name}: connectors`),
+      h(Text, { dimColor: true }, CONNECTOR_GRANT_NOTE),
+      ...held.map(([name, connector], i) => h(Text, { key: `c-${name}`, bold: phase.at === i }, `${mark(i)} ${name.padEnd(width)}  ${connector.url}`)),
+      h(Text, { key: "add", bold: phase.at === held.length }, `${mark(held.length)} Add a connector…`),
+      h(Text, { key: "keys", dimColor: true }, "↑/↓ move · Enter removes a connector, or adds one · Esc back to the agent"),
+    );
+  } else if (phase.kind === "connector") {
+    const agent = state.agents[phase.index];
+    const prompt =
+      phase.field === "name"
+        ? "A name for the connector. Its tools are called by it in a session, so keep it short: gdrive, say."
+        : phase.field === "url"
+          ? `The address of ${phase.name}, as the connector's own page gives it. https only.`
+          : `The id of ${phase.name} on this machine's claude.ai account, pasted.`;
+    question = h(
+      Box,
+      { flexDirection: "column" },
+      h(Text, { bold: true }, `${agent.name}: add a connector`),
+      h(Text, null, prompt),
+      ...(phase.field === "id" ? [h(Text, { key: "hint", dimColor: true }, CONNECTOR_ID_HELP)] : []),
+      field(`connector-${phase.field}-${state.attempt}`, state, onTyped, answerConnector),
+      h(Text, { key: "keys", dimColor: true }, "Esc goes back without adding it"),
+    );
+  } else if (phase.kind === "disconnect") {
+    const agent = state.agents[phase.index];
+    question = h(
+      Box,
+      { flexDirection: "column" },
+      h(Text, { bold: true }, `${agent.name}: connectors`),
+      h(Text, { bold: true }, `Remove ${phase.name} from ${agent.name}? y to remove, any other key to keep it.`),
+    );
+  } else if (phase.kind === "unconnect") {
+    const agent = state.agents[phase.index];
+    const names = connectorNames(agent);
+    question = h(
+      Box,
+      { flexDirection: "column" },
+      h(Text, { bold: true }, agent.name),
+      h(
+        Text,
+        null,
+        `Connectors need this machine's own Claude Code account, so paying with an API key removes ${agent.name}'s ${names.length === 1 ? "connector" : "connectors"}: ${names.join(", ")}.`,
+      ),
+      h(Text, { bold: true }, "Remove them and pay with an API key? y to go on, any other key to go back."),
     );
   } else {
     // The ceiling: the last question of the walk, so a good answer there

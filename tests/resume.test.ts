@@ -134,6 +134,9 @@ function harness(over: Partial<ResumeDeps> = {}, initial: InFlightRecord[] = [re
         forget: () => Promise.resolve(),
       } as unknown as Awaited<ReturnType<AsDeps["openKeyStore"]>>),
     checkKey: () => Promise.resolve({ kind: "accepted", brains: ["markdown brain"] }),
+    // No file, so the grant falls back to the entry. Stood in so that no case
+    // here reads the MCP files of whoever is running the suite.
+    readMcpFile: () => Promise.resolve(null),
     loadConfiguration: () => Promise.resolve({ kind: "config", config: config() }),
     inFlight: memory.store,
     isAlive: () => false,
@@ -317,6 +320,8 @@ describe("resume: the command", () => {
       session: { kind: "new", id: CLAIM },
       agent: "dev-bot-mdden",
       mcpConfigPath: mcpConfigPath("dev-bot-mdden"),
+
+      connectors: [],
       cwd,
       harnessCredential: "sk-live",
       connectionKeyVariable: "MDBRAIN_KEY_DEV_BOT_MDDEN",
@@ -332,6 +337,23 @@ describe("resume: the command", () => {
       expect(args).not.toContain(absent);
     }
     expect(started[0].cwd).toBe(cwd);
+  });
+
+  it("471-S11: a resumed session is granted the connectors its agent's own MCP file holds", async () => {
+    const asked: string[] = [];
+    const { deps, context, started, answers } = harness({
+      readMcpFile: (path) => {
+        asked.push(path);
+        return Promise.resolve(
+          claudeHarness.mcpConfigText("MDBRAIN_KEY_DEV_BOT_MDDEN", { gdrive: { id: "mcpsrv_drive", url: "https://drivemcp.googleapis.com/mcp/v1" } }),
+        );
+      },
+    });
+    answers.push({ kind: "resume", claim: CLAIM });
+    expect(await runResume(deps, context)).toBe(0);
+    const args = started[0].args;
+    expect(asked).toEqual([mcpConfigPath("dev-bot-mdden")]);
+    expect(args.slice(args.indexOf("--allowedTools") + 1, args.indexOf("--permission-mode"))).toEqual(["mcp__markdownbrain", "mcp__gdrive"]);
   });
 
   it("163-S8: a session still running is refused, and nothing is spawned", async () => {
@@ -713,6 +735,7 @@ describe("resume: the command", () => {
         directoryExists: resumed.deps.directoryExists,
         openKeyStore: resumed.deps.openKeyStore,
         checkKey: resumed.deps.checkKey,
+        readMcpFile: resumed.deps.readMcpFile,
         loadConfiguration: resumed.deps.loadConfiguration,
         startSession: () => Promise.resolve({ exitCode: 0, signal: null, spawnProblem: null }),
         isTTY: false,

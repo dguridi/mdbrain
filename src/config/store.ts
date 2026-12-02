@@ -19,7 +19,7 @@
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { configDir, configPath, type PathEnv } from "./paths.ts";
-import { newAgentMap, parseConfig, serializeConfig, type Config } from "./schema.ts";
+import { connectorNames, newAgentMap, parseConfig, serializeConfig, type AgentEntry, type Config } from "./schema.ts";
 import { harnessFor, type HarnessSpec } from "../run/harness.ts";
 import { DRAFT_VERSION, mcpFileNameFor, parseDraft, type ConfigureDraft } from "../configure/questions.ts";
 
@@ -158,15 +158,23 @@ export async function removeMcpConfig(agentName: string, env?: PathEnv): Promise
  * and this module's question is only where it goes and when it is rewritten.
  * The spec is passed rather than defaulted, so a caller cannot write one
  * harness's file for an agent that named another.
+ *
+ * **It takes the entry rather than the pieces of it the file is made from.**
+ * The file holds the key's variable and every connector the entry names, and
+ * the session's grant is written from that same entry; a caller handing over
+ * the variable alone would write a file that leaves out servers the grant
+ * names, with nothing to say so.
+ *
+ * @param entry the agent's configuration: its key variable and its connectors
  */
 export async function writeMcpConfig(
   agentName: string,
-  connectionKeyVariable: string,
+  entry: Pick<AgentEntry, "env" | "connectors">,
   harness: HarnessSpec,
   env?: PathEnv,
 ): Promise<string> {
   const path = mcpConfigPath(agentName, env);
-  const text = harness.mcpConfigText(connectionKeyVariable);
+  const text = harness.mcpConfigText(entry.env.connectionKey, entry.connectors);
   const current = await readFile(path, "utf8").catch(() => null);
   if (current === text) return path;
   await mkdir(dirname(path), { recursive: true });
@@ -179,6 +187,43 @@ export async function writeMcpConfig(
     throw cause;
   }
   return path;
+}
+
+/**
+ * The connectors a session pointed at this file is granted: the ones the file
+ * itself holds.
+ *
+ * **Read off the file rather than off the configuration in hand**, because the
+ * two can part. `run` holds the configuration it read at start-up while
+ * `configure` may rewrite an agent's file under it, and `as` reads a
+ * `config.json` that may have been edited by hand since the file was last
+ * written. A grant taken from the configuration would then name a server the
+ * file does not supply, or leave one it does supply without a grant; taken
+ * from the file, the servers granted are the servers supplied, whoever wrote
+ * the file last.
+ *
+ * A file that cannot be read, or is not this harness's, falls back to the
+ * entry's own list: the session it belongs to has a larger problem than its
+ * grant, and that problem is reported where it surfaces.
+ *
+ * @param path the per-agent MCP file the session will be pointed at
+ * @param entry the agent's configuration, for the fallback
+ * @param read the file's text or null, handed in so a caller that stands its
+ *   disk in can stand this read in with it
+ */
+export async function suppliedConnectors(
+  path: string,
+  harness: HarnessSpec,
+  entry: Pick<AgentEntry, "connectors">,
+  read: (path: string) => Promise<string | null> = readMcpText,
+): Promise<string[]> {
+  const text = await read(path);
+  return (text === null ? null : harness.connectorsIn(text)) ?? connectorNames(entry);
+}
+
+/** An MCP file's text, or null when it cannot be read. */
+export function readMcpText(path: string): Promise<string | null> {
+  return readFile(path, "utf8").catch(() => null);
 }
 
 /** The codes Windows answers a rename with while the target is open elsewhere. */
@@ -228,7 +273,7 @@ export async function syncMcpConfigs(config: Config, env?: PathEnv): Promise<{ m
   // it would be absent from `keep` and removed again as though it were stale.
   const mcpPaths = newAgentMap() as unknown as Record<string, string>;
   for (const [name, entry] of Object.entries(config.agents)) {
-    mcpPaths[name] = await writeMcpConfig(name, entry.env.connectionKey, harnessFor(entry.harness), env);
+    mcpPaths[name] = await writeMcpConfig(name, entry, harnessFor(entry.harness), env);
   }
   // The sweep still knows one file shape — `agent-*.json` — which is the half of
   // this seam that has NOT moved. It is correct while every harness writes JSON

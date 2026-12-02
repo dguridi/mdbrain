@@ -71,6 +71,13 @@ import {
   type KeyOutcome,
 } from "../configure/questions.ts";
 import { askOnScreen, type ScreenPlan, type ScreenResult } from "../configure/screen.ts";
+import { connectorCheckWarning } from "../configure/questions.ts";
+import { harnessFor } from "../run/harness.ts";
+import { checkServers } from "../run/execute.ts";
+import type { Connector } from "../config/schema.ts";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
 import { login } from "./login.ts";
 import { readySession } from "./session.ts";
 
@@ -94,6 +101,63 @@ export interface ConfigureDeps {
    * one that will ask a person before it hands a key over.
    */
   platform: string;
+  /**
+   * Asks the harness whether a connector just added connects here, answering
+   * the warning to show or null. An edge because it starts the harness.
+   */
+  checkConnector: (
+    agent: { name: string; cwd: string; connectionKeyVariable: string },
+    name: string,
+    connector: Connector,
+    signal: AbortSignal,
+  ) => Promise<string | null>;
+}
+
+/**
+ * Ask the harness whether one connector connects on this machine, for an agent
+ * whose configuration has not been saved yet.
+ *
+ * The session is the one `run` would check with — the same flags, in the
+ * agent's own directory — pointed at a file holding this connector, written
+ * to a temporary directory because the agent's real file is only rewritten
+ * when the menu is saved. No connection key is handed over: the check reads
+ * how the connector stands, and the brain's server failing to sign in beside
+ * it changes nothing about that.
+ *
+ * @param signal ends the check early, for when the screen has gone and nobody
+ *   is left to read the warning
+ * @returns the warning to show, or null when the connector connected
+ */
+export async function checkConnectorNow(
+  agent: { name: string; cwd: string; connectionKeyVariable: string },
+  name: string,
+  connector: Connector,
+  signal?: AbortSignal,
+  env: Record<string, string | undefined> = process.env,
+): Promise<string | null> {
+  const spec = harnessFor("claude");
+  const directory = await mkdtemp(join(tmpdir(), "mdbrain-connector-"));
+  try {
+    const file = join(directory, "mcp.json");
+    await writeFile(file, spec.mcpConfigText(agent.connectionKeyVariable, { [name]: connector }), "utf8");
+    const spawnable = spec.buildConnectorCheck({
+      session: { kind: "new", id: randomUUID() },
+      agent: agent.name,
+      mcpConfigPath: file,
+      connectors: [name],
+      cwd: agent.cwd,
+      harnessCredential: null,
+      connectionKeyVariable: agent.connectionKeyVariable,
+      connectionKey: "",
+      parentEnv: env,
+    });
+    const check = await checkServers({ spawnable, cwd: agent.cwd, read: spec.readServerStates, ...(signal ? { signal } : {}) });
+    return check.kind === "states"
+      ? connectorCheckWarning(name, check.states.get(name) === true)
+      : connectorCheckWarning(name, null, check.reason);
+  } finally {
+    await rm(directory, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 /** The sentence for a `configure` with nobody at the terminal. */
@@ -302,6 +366,8 @@ export async function runConfigure(deps: ConfigureDeps, context: CommandContext,
   }
 
   const choices = agentChoices(roster, existing, stillVisible);
+  /** Aborted when the screen has gone, which stops any connector check still running. */
+  const leaving = new AbortController();
   const plan: ScreenPlan = {
     choices,
     emptyOrganizations,
@@ -317,6 +383,7 @@ export async function runConfigure(deps: ConfigureDeps, context: CommandContext,
     // Fire and forget: a draft that cannot be written must not interrupt a
     // question, and the next read simply finds nothing to offer.
     record: (d) => void saveDraft(d),
+    checkConnector: (agent, name, connector) => deps.checkConnector(agent, name, connector, leaving.signal),
     ...(options.openAt === undefined ? {} : { openAt: options.openAt }),
     // What a save would do that no answer shows: rewrite a file whose old limits
     // are no longer read, and mint when `--new-keys` asked for it.
@@ -324,6 +391,9 @@ export async function runConfigure(deps: ConfigureDeps, context: CommandContext,
   };
 
   const answers = await deps.ask(plan);
+  // A connector check still running has nobody left to warn, and the command
+  // must not wait on it or exit around the harness it started.
+  leaving.abort();
   if (answers === "unchanged") {
     // Leaving a menu with nothing changed is an ordinary way out, not a
     // cancellation: the file on disk is already what the person wants.
@@ -445,6 +515,7 @@ const liveDeps = (): ConfigureDeps => ({
   listDirectory,
   openKeyStore: () => openConnectionKeyStore(),
   platform: process.platform,
+  checkConnector: (agent, name, connector, signal) => checkConnectorNow(agent, name, connector, signal),
 });
 
 /**

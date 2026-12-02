@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,6 +9,19 @@ import { logout } from "../src/commands/logout.ts";
 import { whoami } from "../src/commands/whoami.ts";
 import { readySession } from "../src/commands/session.ts";
 import { loadSession, SESSION_LOCK_STALE_MS } from "../src/auth/store.ts";
+
+// A pass-through `writeFile` with one hook, so a case can make another process
+// act at an exact point inside the store: between two of its own file operations,
+// which no timer can land in reliably.
+const beforeWrite = vi.hoisted(() => ({ hook: null as ((path: string) => void) | null }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  const writeFile: typeof real.writeFile = (path, ...rest) => {
+    beforeWrite.hook?.(String(path));
+    return real.writeFile(path, ...rest);
+  };
+  return { ...real, writeFile, default: { ...real, writeFile } };
+});
 
 interface Call {
   url: string;
@@ -459,6 +472,21 @@ describe("the roster whoami asks for", () => {
 describe("two commands renewing one login at once", () => {
   const nowS = () => Math.floor(Date.now() / 1000);
   const fresh = () => json({ access_token: "a-fresh-one", refresh_token: "rt2", expires_at: nowS() + 3600 });
+  const lockPath = () => join(process.env.MDBRAIN_STATE_DIR!, "session.json.lock");
+  const writeStaleLock = (lock: string, text: string) => {
+    writeFileSync(lock, text);
+    const old = (Date.now() - SESSION_LOCK_STALE_MS - 1000) / 1000;
+    utimesSync(lock, old, old);
+  };
+  const guardFor = (lock: string, staleText: string) =>
+    `${lock}.${createHash("sha256").update(staleText).digest("hex").slice(0, 16)}`;
+  const until = async (done: () => boolean) => {
+    const by = Date.now() + 5000;
+    while (!done()) {
+      if (Date.now() > by) throw new Error("timed out waiting for the store");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
 
   it("202-S19: three commands that find the token expired refresh it once, and all three get the new one", async () => {
     await withRuntime(EXPIRED, fresh, async (calls) => {
@@ -471,10 +499,8 @@ describe("two commands renewing one login at once", () => {
 
   it("202-S20: a lock left by a process that died is taken over once it is stale", async () => {
     await withRuntime(EXPIRED, fresh, async (calls) => {
-      const lock = join(process.env.MDBRAIN_STATE_DIR!, "session.json.lock");
-      writeFileSync(lock, "");
-      const old = (Date.now() - SESSION_LOCK_STALE_MS - 1000) / 1000;
-      utimesSync(lock, old, old);
+      const lock = lockPath();
+      writeStaleLock(lock, "");
       expect(await readySession()).toEqual({ kind: "ready", accessToken: "a-fresh-one" });
       expect(calls).toHaveLength(1);
       expect(existsSync(lock)).toBe(false);
@@ -485,11 +511,9 @@ describe("two commands renewing one login at once", () => {
   // second would remove the fresh lock the first made in its place.
   it("202-S20: a stale lock another process is already taking over is left to it", async () => {
     await withRuntime(EXPIRED, fresh, async (calls) => {
-      const lock = join(process.env.MDBRAIN_STATE_DIR!, "session.json.lock");
-      writeFileSync(lock, "the-dead-one");
-      const old = (Date.now() - SESSION_LOCK_STALE_MS - 1000) / 1000;
-      utimesSync(lock, old, old);
-      const guard = `${lock}.${createHash("sha256").update("the-dead-one").digest("hex").slice(0, 16)}`;
+      const lock = lockPath();
+      writeStaleLock(lock, "the-dead-one");
+      const guard = guardFor(lock, "the-dead-one");
       writeFileSync(guard, "");
       const asked = readySession();
       await new Promise((resolve) => setTimeout(resolve, 150));
@@ -500,6 +524,43 @@ describe("two commands renewing one login at once", () => {
       rmSync(guard);
       expect(await asked).toEqual({ kind: "ready", accessToken: "a-fresh-one" });
       expect(calls).toHaveLength(1);
+    });
+  });
+
+  // The guard settles which of two takers removes a stale lock, but not what the
+  // lock holds by the time the winner gets there: a third process can take over
+  // and lock again between this one's stale read and its guard. The winner must
+  // re-read and leave a lock that is no longer the stale one.
+  it("202-S20: a taker that wins the guard after the stale lock was replaced leaves the replacement alone", async () => {
+    await withRuntime(EXPIRED, fresh, async (calls) => {
+      const lock = lockPath();
+      writeStaleLock(lock, "the-dead-one");
+      const guard = guardFor(lock, "the-dead-one");
+      let fired = false;
+      // As a real taker would: the stale lock removed, then its own created
+      // exclusively, all just before this process creates the guard.
+      beforeWrite.hook = (path) => {
+        if (path !== guard) return;
+        beforeWrite.hook = null;
+        fired = true;
+        rmSync(lock);
+        writeFileSync(lock, "the-next-taking", { flag: "wx" });
+      };
+      const asked = readySession();
+      try {
+        // The guard is released once takeOver is done with it.
+        await until(() => fired && !existsSync(guard));
+        expect(readFileSync(lock, "utf8")).toBe("the-next-taking");
+        expect(calls).toHaveLength(0);
+        // The next taker finishes without refreshing, so this one still has to.
+        rmSync(lock);
+        expect(await asked).toEqual({ kind: "ready", accessToken: "a-fresh-one" });
+        expect(calls).toHaveLength(1);
+      } finally {
+        beforeWrite.hook = null;
+        rmSync(lock, { force: true });
+        await asked.catch(() => undefined);
+      }
     });
   });
 

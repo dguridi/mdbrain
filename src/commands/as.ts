@@ -38,7 +38,7 @@
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { CommandContext, CommandSpec } from "../cli.ts";
-import { loadConfig, mcpConfigPath } from "../config/store.ts";
+import { loadConfig, mcpConfigPath, readMcpText, suppliedConnectors } from "../config/store.ts";
 import { configPath } from "../config/paths.ts";
 import { openConnectionKeyStore, type ConnectionKeyStore } from "../config/secrets.ts";
 import { ambiguousAgentMessage, resolveAgent } from "../as/choose.ts";
@@ -83,6 +83,13 @@ export interface AsDeps {
    * answer is `unchecked`.
    */
   checkKey: (key: string) => Promise<Probe>;
+  /**
+   * An agent's MCP file as text, or null when it cannot be read — read for the
+   * connectors a session pointed at that file is granted. An edge because it is
+   * a read of the config root: what this command spawns must be testable on a
+   * machine whatever connectors that machine's own agents have been given.
+   */
+  readMcpFile: (path: string) => Promise<string | null>;
 }
 
 /**
@@ -96,7 +103,7 @@ export const AS_CHECK_TIMEOUT_MS = 3_000;
  * {@link AsDeps} a resume shares, because a resume is an attended session that
  * starts from a transcript.
  */
-export type AttendedDeps = Pick<AsDeps, "env" | "directoryExists" | "openKeyStore" | "checkKey">;
+export type AttendedDeps = Pick<AsDeps, "env" | "directoryExists" | "openKeyStore" | "checkKey" | "readMcpFile">;
 
 const defaultDeps: AsDeps = {
   env: process.env,
@@ -119,6 +126,7 @@ const defaultDeps: AsDeps = {
   // The handshake alone: a refusal is answered on it, and the brains the second
   // request would name are nothing this command reads.
   checkKey: (key) => presentConnectionKey(key, AbortSignal.timeout(AS_CHECK_TIMEOUT_MS), true).then(readProbe, unreachedProbe),
+  readMcpFile: readMcpText,
 };
 
 /** The preflight's edges as this process has them, for the other attended path to start from. */
@@ -127,6 +135,7 @@ export const defaultAttendedDeps: AttendedDeps = {
   directoryExists: defaultDeps.directoryExists,
   openKeyStore: defaultDeps.openKeyStore,
   checkKey: defaultDeps.checkKey,
+  readMcpFile: defaultDeps.readMcpFile,
 };
 
 /** The refusal for a key the server would not take, naming the command that explains it. */
@@ -230,6 +239,7 @@ export async function runAs(deps: AsDeps, context: CommandContext): Promise<numb
     session: { kind: "new", id: deps.newSessionId() },
     agent,
     mcpConfigPath: mcpConfigPath(agent),
+    connectors: await suppliedConnectors(mcpConfigPath(agent), ready.spec, entry, deps.readMcpFile),
     cwd: entry.cwd,
     harnessCredential: ready.harnessCredential,
     connectionKeyVariable: entry.env.connectionKey,

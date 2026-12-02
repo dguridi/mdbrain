@@ -17,16 +17,19 @@
 // window closing into a stop through the registry below, or a command the
 // session's shell was running is left behind where nobody can see it.
 //
-// **There are two spawns here and not one spawn with a mode on it.** An
+// **There are three spawns here and not one spawn with a mode on it.** An
 // unattended session captures its streams, is detached, and is bounded by a wall
 // clock; an attended one inherits all three streams, must not be detached, and
-// has no outer bound at all. They differ in every field that matters, so a single
-// function taking a boolean would read as one behaviour with a switch in it
-// rather than as two things that happen to share a spawn call. What they do share
-// is the rule in the paragraph above: both always resolve.
+// has no outer bound at all; and a session started only to learn which of its
+// servers connected is read line by line and stopped on the line that says,
+// before it has asked the model anything. They differ in every field that
+// matters, so a single function taking a mode would read as one behaviour with a
+// switch in it rather than as three things that happen to share a spawn call.
+// What they do share is the rule in the paragraph above: all three always
+// resolve.
 
 import { spawn } from "node:child_process";
-import type { Spawnable } from "./harness.ts";
+import type { ServerStates, Spawnable } from "./harness.ts";
 
 /** How long to wait, after asking a session to stop, before killing it. */
 export const GRACE_MS = 30_000;
@@ -142,6 +145,118 @@ function stopChild(child: ReturnType<typeof spawn>, hard: boolean, isWindows: bo
       // Nothing left to signal.
     }
   }
+}
+
+/** How long a server check waits for its answer before giving up on the session. */
+export const SERVER_CHECK_MS = 60_000;
+
+/** What a server check is asked to do. */
+export interface ServerCheckRequest {
+  spawnable: Spawnable;
+  cwd: string;
+  /** Reads one line of the session's output for the servers it started with. */
+  read: (line: string) => ServerStates | null;
+  /** How long to wait for the line that says. Defaults to {@link SERVER_CHECK_MS}. */
+  timeoutMs?: number;
+  /**
+   * Ends the check early, as unanswered. For a caller that is leaving: a
+   * command must not go on waiting for an answer nobody will read, or exit
+   * around a child it started.
+   */
+  signal?: AbortSignal;
+}
+
+/**
+ * What a server check learned: how each server stands, or that the session
+ * ended, or ran out its time, without saying.
+ */
+export type ServerCheck = { kind: "states"; states: ServerStates } | { kind: "unanswered"; reason: string };
+
+/**
+ * Start a session, read which of its servers connected, and stop it.
+ *
+ * **The child is stopped on the line that answers**, which the harness writes
+ * before its first request to the model, so a check costs a process and no
+ * tokens. It is stopped hard on every platform: there is no turn to leave
+ * resumable, and nothing it wrote that anybody will read.
+ *
+ * **Four ways it can fail to answer, and each is an answer of its own** — the
+ * command would not spawn, the session ended first, the time ran out, or the
+ * caller stopped waiting. The caller decides what silence means; this only
+ * says which silence it was.
+ *
+ * **Not detached, unlike an unattended session.** A check runs while the
+ * command that started it is still starting, before any handler for an
+ * interrupt exists; left in the terminal's own process group, Ctrl-C reaches
+ * the child as it reaches the parent, rather than leaving a session behind
+ * that goes on to ask its question.
+ *
+ * @returns what was learned — never a rejection
+ */
+export function checkServers(request: ServerCheckRequest, given: Partial<ExecuteDeps> = {}): Promise<ServerCheck> {
+  const deps: ExecuteDeps = { ...defaultDeps, ...given };
+  const { spawnable, cwd } = request;
+  return new Promise<ServerCheck>((resolve) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = deps.spawn(spawnable.command, spawnable.args, {
+        cwd,
+        env: spawnable.env,
+        // A hidden console on Windows, as an unattended session has, so nothing
+        // it prints lands on the screen.
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (cause) {
+      resolve({ kind: "unanswered", reason: `the harness could not be started: ${(cause as Error).message}` });
+      return;
+    }
+
+    let settled = false;
+    let pending = "";
+    /**
+     * @param running whether the child may still be alive. A child that has
+     *   closed, or never started, is not signalled: its pid is the system's to
+     *   hand to another process, and a stop sent to it could land there.
+     */
+    const settle = (check: ServerCheck, running = true) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      request.signal?.removeEventListener("abort", onAbort);
+      if (running) stopChild(child, true, deps.isWindows);
+      resolve(check);
+    };
+    const onAbort = () => settle({ kind: "unanswered", reason: "the check was stopped before the harness answered" });
+    const timer = setTimeout(
+      () => settle({ kind: "unanswered", reason: "the harness did not say which servers connected in time" }),
+      request.timeoutMs ?? SERVER_CHECK_MS,
+    );
+    timer.unref?.();
+    if (request.signal?.aborted) onAbort();
+    else request.signal?.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      pending += chunk.toString("utf8");
+      let end = pending.indexOf("\n");
+      while (end !== -1) {
+        const states = request.read(pending.slice(0, end));
+        if (states !== null) return settle({ kind: "states", states });
+        pending = pending.slice(end + 1);
+        end = pending.indexOf("\n");
+      }
+    });
+    // Drained and dropped: a pipe nobody reads fills, and a child blocked on a
+    // full pipe never writes the line this is waiting for.
+    child.stderr?.on("data", () => {});
+    child.on("error", (cause: Error) => settle({ kind: "unanswered", reason: `the harness could not be started: ${cause.message}` }, false));
+    child.on("close", () => {
+      // A last line with no newline after it is still a line.
+      const states = pending === "" ? null : request.read(pending);
+      settle(states !== null ? { kind: "states", states } : { kind: "unanswered", reason: "the harness ended without saying which servers connected" }, false);
+    });
+  });
 }
 
 /**
