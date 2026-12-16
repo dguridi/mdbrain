@@ -219,6 +219,13 @@ export interface HarnessSpec {
   readServerStates(line: string): ServerStates | null;
   readOutcome(end: SessionEnd): Outcome;
   /**
+   * One line of an unattended session's output read for what it is doing: the
+   * tool calls the line starts, or null when the line starts none. Pure, so what
+   * a line means is decided here once and neither presenter has to know the
+   * harness's format.
+   */
+  readActivity(line: string): SessionActivity | null;
+  /**
    * What an ended session spent, read from the harness's own record of it,
    * for when its outcome carries no cost. Optional because it reads a file
    * format that is the harness's, not the protocol's; a harness without one
@@ -231,6 +238,94 @@ export interface HarnessSpec {
    * @returns the recovered usage, or null when nothing of the session was found
    */
   recoverUsage?(claim: string, from: Date, to: Date, env: PathEnv): Promise<RecoveredUsage | null>;
+}
+
+/**
+ * What one line of a session's output says it is doing.
+ *
+ * `label` names the last tool call the line starts, with the shortest useful
+ * part of its input (`Bash npm test`, `Read src/a.ts`), already cut to
+ * {@link ACTIVITY_LABEL_LIMIT}. `calls` is how many tool calls the line starts,
+ * which a model can batch, so the running count stays a count of calls rather
+ * than of lines.
+ */
+export interface SessionActivity {
+  label: string;
+  calls: number;
+}
+
+/** The longest activity label, which has a roster row to share. */
+export const ACTIVITY_LABEL_LIMIT = 60;
+
+/**
+ * The input fields that say what a tool call is about, in the order they are
+ * tried. A command, a file or a pattern is what a person glancing at the row
+ * wants; a tool with none of them is named alone rather than with a guess.
+ */
+const ACTIVITY_INPUT_KEYS = ["command", "file_path", "path", "notebook_path", "pattern", "url", "query", "description", "prompt"];
+
+/**
+ * A tool's name as a person reads it. An MCP tool is `mcp__<server>__<tool>`,
+ * shown as `<server> <tool>` so the server a call went to is not lost.
+ */
+function toolName(name: string): string {
+  const match = /^mcp__(.+?)__(.+)$/.exec(name);
+  return match === null ? name : `${match[1]} ${match[2]}`;
+}
+
+/**
+ * The label for one tool call, cut to the limit with an ellipsis that says so.
+ * Whitespace is folded, because a multi-line command would otherwise break the
+ * row it is drawn in.
+ */
+export function activityLabel(name: string, input: unknown): string {
+  let detail = "";
+  if (typeof input === "object" && input !== null) {
+    const fields = input as Record<string, unknown>;
+    for (const key of ACTIVITY_INPUT_KEYS) {
+      const value = fields[key];
+      if (typeof value === "string" && value.trim() !== "") {
+        detail = value;
+        break;
+      }
+    }
+  }
+  const label = `${toolName(name)} ${detail}`.replace(/\s+/g, " ").trim();
+  return label.length <= ACTIVITY_LABEL_LIMIT ? label : `${label.slice(0, ACTIVITY_LABEL_LIMIT - 1)}…`;
+}
+
+/**
+ * One line of Claude Code's `stream-json` read for the tool calls it starts.
+ *
+ * **Only an `assistant` message's `tool_use` blocks**, and deliberately
+ * nothing else. Thinking, text, tool results and the 30-second heartbeats are
+ * all in the stream, but the row says one thing — the call the session is on —
+ * and a label that also changed on a heartbeat would make the age beside it
+ * measure the timer rather than the work.
+ */
+export function claudeActivity(line: string): SessionActivity | null {
+  // Most lines are not assistant messages; a cheap test spares parsing every
+  // tool result, which can be kilobytes.
+  if (!line.includes('"tool_use"')) return null;
+  let event: unknown;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (typeof event !== "object" || event === null) return null;
+  const { type, message } = event as Record<string, unknown>;
+  if (type !== "assistant" || typeof message !== "object" || message === null) return null;
+  const content = (message as Record<string, unknown>).content;
+  if (!Array.isArray(content)) return null;
+  const calls = content.filter(
+    (block): block is Record<string, unknown> =>
+      typeof block === "object" && block !== null && (block as Record<string, unknown>).type === "tool_use",
+  );
+  if (calls.length === 0) return null;
+  const last = calls[calls.length - 1];
+  const name = typeof last.name === "string" ? last.name : "a tool";
+  return { label: activityLabel(name, last.input), calls: calls.length };
 }
 
 /** Whether each server a session started with connected, by the server's name. */
@@ -507,11 +602,18 @@ export const claudeHarness: HarnessSpec = {
         // to put the refusal to, which is the whole difference between the two.
         "--permission-prompts",
         "none",
-        // `json` and not `stream-json`: one result object at the end. The live
-        // view's spinner attests that the process is alive and claims nothing
-        // about progress, precisely because nothing is said until this arrives.
+        // **`stream-json`, one JSON line per message, tool call and heartbeat,
+        // with the result object last.** Two things are read off it as it
+        // arrives and at the end: the tool each call names, for the live view's
+        // activity line, and the init line's server states, because a session
+        // whose workspace server never connected reports success on every field
+        // of its result. `--verbose` is what the harness requires beside it
+        // under `-p`, and it refuses the pair without it. Not
+        // `--include-partial-messages`: that adds the token-level deltas, in
+        // bursts, and nothing on screen wants them.
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
         // **Only when one was set.** Without it the harness spends what the
         // session spends: nothing extra on a subscription, and on an API key what
         // the person chose by not setting one. There is no `--max-turns`: a turn
@@ -573,6 +675,8 @@ export const claudeHarness: HarnessSpec = {
   readServerStates: claudeServerStates,
 
   readOutcome,
+
+  readActivity: claudeActivity,
 
   async recoverUsage(claim, from, to, env) {
     const usage = await readTranscriptUsage(claudeProjectsDir(env), claim, from, to);

@@ -181,6 +181,7 @@ const ending = (over: Partial<SessionEnd> = {}): SessionEnd => ({
 
 const good = (over: Record<string, unknown> = {}) =>
   JSON.stringify({
+    type: "result",
     is_error: false,
     subtype: "success",
     terminal_reason: "completed",
@@ -403,13 +404,12 @@ describe("run: the session's invocation", () => {
     expect(built.command).toBe("claude");
     expect(built.args).toContain("--strict-mcp-config");
     expect(built.args.join(" ")).toContain("--permission-mode auto");
-    expect(built.args.join(" ")).toContain("--output-format json");
+    expect(built.args.join(" ")).toContain("--output-format stream-json --verbose");
     expect(built.args.join(" ")).toContain("--session-id 3f2a0000-0000-4000-8000-000000000000");
     expect(built.args).not.toContain("--bare");
     expect(built.args).not.toContain("--input-format");
-    // The live view changed nothing about what is spawned: `stream-json` stays
-    // deferred, so a spinner attests liveness and never progress.
-    expect(built.args.join(" ")).not.toContain("stream-json");
+    // The token-level deltas are a firehose nothing on screen reads.
+    expect(built.args).not.toContain("--include-partial-messages");
   });
 
   it("105-S87: the argv allows the workspace server the MCP file declares, by the name that file gives it", () => {
@@ -579,6 +579,7 @@ describe("run: the outcome", () => {
       ending({
         exitCode: 0,
         stdout: JSON.stringify({
+          type: "result",
           is_error: true,
           subtype: "success",
           terminal_reason: "api_error",
@@ -602,7 +603,7 @@ describe("run: the outcome", () => {
     const out = readOutcome(
       ending({
         credentialVariable: null,
-        stdout: JSON.stringify({ is_error: true, api_error_status: 401, result: "Failed to authenticate." }),
+        stdout: JSON.stringify({ type: "result", is_error: true, api_error_status: 401, result: "Failed to authenticate." }),
       }),
     );
     expect(out.message).toContain("this machine's own signed-in account");
@@ -1139,7 +1140,7 @@ describe("run: the command, driven end to end", () => {
 
   it("105-S37: a failed outcome starts no second session for that unit — the claim is spent", async () => {
     const startSession = vi.fn(async () => ({
-      stdout: JSON.stringify({ is_error: true, result: "it went wrong" }),
+      stdout: JSON.stringify({ type: "result", is_error: true, result: "it went wrong" }),
       stderr: "",
       exitCode: 1,
       timedOut: false,
@@ -1286,7 +1287,7 @@ describe("run: the command, driven end to end", () => {
     expect((await drive()).code).toBe(0);
     const failed = await drive({
       startSession: async () => ({
-        stdout: JSON.stringify({ is_error: true, result: "no" }),
+        stdout: JSON.stringify({ type: "result", is_error: true, result: "no" }),
         stderr: "",
         exitCode: 1,
         timedOut: false,
@@ -1813,7 +1814,7 @@ describe("run: the live view", () => {
 
   it("105-S54: an agent idle, then running, then idle again reflects each transition", () => {
     const idle = feed([{ kind: "configured", agent: "dev-bot-mdden" }]);
-    expect(idle.agents).toEqual([{ agent: "dev-bot-mdden", state: "idle", note: null, queued: 0, claim: null, startedAt: null }]);
+    expect(idle.agents).toEqual([{ agent: "dev-bot-mdden", state: "idle", note: null, queued: 0, claim: null, startedAt: null, activity: null }]);
 
     const running = applyEvent(idle, {
       kind: "start",
@@ -2081,7 +2082,7 @@ describe("run: what the review found", () => {
     const { spawn } = await import("node:child_process");
     // A long run of em dashes: three bytes each, far past one chunk, so a
     // boundary lands inside a character with near certainty.
-    const script = `const s = "—".repeat(60000); process.stdout.write(JSON.stringify({ is_error: false, result: s }));`;
+    const script = `const s = "—".repeat(60000); process.stdout.write(JSON.stringify({ type: "result", is_error: false, result: s }));`;
     const ended = await runSession(
       {
         spawnable: { command: process.execPath, args: ["-e", script], env: { PATH: process.env.PATH ?? "" } },
@@ -2433,6 +2434,49 @@ describe("run: the countdown and the keys", () => {
     expect(kinds.indexOf("phase:finishing")).toBeLessThan(kinds.indexOf("stopped"));
     // And never a deadline, because there is no next poll to count down to.
     expect(kinds).not.toContain("phase:waiting");
+  });
+
+  it("487-S18: each tool call a session starts reaches the view as it happens, with the running count, between its start and its ending", async () => {
+    captured.events.length = 0;
+    const call = (...names: string[]) =>
+      JSON.stringify({ type: "assistant", message: { content: names.map((name) => ({ type: "tool_use", name, input: { command: `${name} it` } })) } });
+    const driven = await drive({
+      isTTY: true,
+      startSession: async (request) => {
+        request.onLine?.(JSON.stringify({ type: "system", subtype: "init", mcp_servers: [{ name: "markdownbrain", status: "connected" }] }));
+        request.onLine?.(call("Bash"));
+        request.onLine?.(call("Read", "Grep"));
+        request.onLine?.(good());
+        return { stdout: good(), stderr: "", exitCode: 0, timedOut: false, stoppedBy: null, windows: false, signal: null, spawnProblem: null };
+      },
+    });
+    expect(driven.code).toBe(0);
+    const activity = captured.events.filter((e) => e.kind === "activity");
+    expect(activity).toEqual([
+      { kind: "activity", agent: "dev-bot-mdden", claim: expect.any(String), label: "Bash Bash it", toolCalls: 1 },
+      { kind: "activity", agent: "dev-bot-mdden", claim: expect.any(String), label: "Grep Grep it", toolCalls: 3 },
+    ]);
+    const kinds = captured.events.map((e) => e.kind);
+    expect(kinds.indexOf("start")).toBeLessThan(kinds.indexOf("activity"));
+    expect(kinds.lastIndexOf("activity")).toBeLessThan(kinds.indexOf("done"));
+    const start = captured.events.find((e) => e.kind === "start");
+    expect(activity.every((e) => e.kind === "activity" && start?.kind === "start" && e.claim === start.claim)).toBe(true);
+
+    // The count is each session's own: the next unit starts again from one.
+    captured.events.length = 0;
+    const two = await drive({
+      isTTY: true,
+      claim: async () => ({ work: [unit("dev-bot-mdden", "c1", 1), unit("dev-bot-mdden", "c2", 2)], refused: [] }),
+      startSession: async (request) => {
+        request.onLine?.(call("Bash"));
+        return { stdout: good(), stderr: "", exitCode: 0, timedOut: false, stoppedBy: null, windows: false, signal: null, spawnProblem: null };
+      },
+    });
+    expect(two.code).toBe(0);
+    expect(captured.events.filter((e) => e.kind === "activity").map((e) => e.kind === "activity" && [e.claim, e.toolCalls])).toEqual([
+      ["c1", 1],
+      ["c2", 1],
+    ]);
   });
 });
 

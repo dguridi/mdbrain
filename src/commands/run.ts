@@ -55,7 +55,7 @@ import {
   type RosterView,
   type Startup,
 } from "../run/loop.ts";
-import { credentialsCollide, harnessFor, unconnected } from "../run/harness.ts";
+import { credentialsCollide, harnessFor, unconnected, type SessionActivity } from "../run/harness.ts";
 import { checkServers, runSession, type Stopper, type StopRegistry } from "../run/execute.ts";
 import { diskInFlight, processAlive, type InFlightRecord, type InFlightStore } from "../run/inflight.ts";
 import { leftBehindNote } from "../resume/rows.ts";
@@ -988,9 +988,16 @@ export async function runRun(deps: RunDeps, context: CommandContext): Promise<nu
           },
         );
     };
+    // The count is this session's, kept here rather than in the view, so the
+    // event carries a fact the runner holds and the screen only draws it.
+    let toolCalls = 0;
+    const onActivity = (activity: SessionActivity) => {
+      toolCalls += activity.calls;
+      say({ kind: "activity", agent, claim, label: activity.label, toolCalls });
+    };
     let outcome: Outcome;
     try {
-      outcome = await oneSession(deps, heldKey, mcpFiles, entry, unit, sessionStopFor(claim), onSpawned);
+      outcome = await oneSession(deps, heldKey, mcpFiles, entry, unit, sessionStopFor(claim), onSpawned, onActivity);
     } catch (cause) {
       outcome = spawnFailed(`the session could not be run: ${(cause as Error).message}`);
     }
@@ -1087,10 +1094,10 @@ export async function runRun(deps: RunDeps, context: CommandContext): Promise<nu
     // not getting in, which is what a key renewed under a running runner looks
     // like from here.
     //
-    // **It cannot see every stale key**, and that is worth knowing rather than
-    // assuming away: a workspace server that never connects at all may leave a
-    // session reporting success with nothing done, and no field on the outcome
-    // tells that from a quiet run. Restarting the runner is what picks that up.
+    // *Refused* includes a workspace server that never connected at all,
+    // which the session's init line reports: a renewed key is the likeliest
+    // reason, and that session would otherwise read as a success with nothing
+    // done.
     //
     // **After the outcome has been said and before the queue advances**: the
     // screen shows what failed before a dialog can appear over it, and the unit
@@ -2113,6 +2120,9 @@ async function writeMcpFiles(
   return { startup: { ...planned, asking, held }, mcpFiles };
 }
 
+/** How long to wait before each further try of a connector check that failed. */
+export const CONNECTOR_RECHECK_MS = [3_000, 10_000] as const;
+
 /**
  * Ask the harness, once for each agent that has connectors and will be asked
  * for, whether those connectors connect — and hold the agents whose do not.
@@ -2146,9 +2156,6 @@ async function writeMcpFiles(
  * @returns the plan, with every agent whose connectors did not connect, or
  *   could not be checked, moved from asking to held
  */
-/** How long to wait before each further try of a connector check that failed. */
-export const CONNECTOR_RECHECK_MS = [3_000, 10_000] as const;
-
 async function checkConnectors(
   deps: RunDeps,
   config: Config,
@@ -2229,6 +2236,7 @@ async function oneSession(
   unit: WorkUnit,
   onStop: StopRegistry,
   onSpawned: (pid: number | undefined) => void,
+  onActivity: (activity: SessionActivity) => void = () => {},
 ): Promise<Outcome> {
   const agent = unit.instruction.agent;
   const spec = harnessFor(entry.harness);
@@ -2307,6 +2315,12 @@ async function oneSession(
       wallClockMs: entry.limits.wallClock === undefined ? null : durationMs(entry.limits.wallClock)!,
       onStop,
       onSpawned,
+      // Each line read for what the session is doing, as it arrives. What a
+      // line means is the harness's to say; this only passes on what it said.
+      onLine: (line) => {
+        const activity = spec.readActivity(line);
+        if (activity !== null) onActivity(activity);
+      },
     },
     // The same platform answer the hangup wiring uses, so a session is never
     // spawned for one platform while the runner's signals are wired for another.

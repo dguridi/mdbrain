@@ -63,9 +63,12 @@ export interface Outcome {
    * the key rather than at the work. Matching the prose to find that out would
    * tie a decision to a sentence written to be read by a person.
    *
-   * **False when only a connector's tools were refused.** A connector is
-   * reached through the machine's own login and never with the connection key,
-   * so that refusal says nothing about the key.
+   * **True as well when the workspace server never connected**, which is how a
+   * key the server no longer accepts can also look from here.
+   *
+   * **False when only a connector's tools were refused, or only a connector
+   * failed to connect.** A connector is reached through the machine's own login
+   * and never with the connection key, so that says nothing about the key.
    */
   workspaceToolsRefused: boolean;
 }
@@ -225,34 +228,98 @@ export function toolsRefusedNote(denied: readonly { tool: string; count: number 
 export const UNREADABLE_OUTCOME_MESSAGE =
   "The harness exited cleanly and printed something that was not a result object; nothing can be said about what it did.";
 
+/** Whether a parsed value is the harness's result object, by the type it names itself with. */
+function isResult(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) && value.type === "result";
+}
+
 /**
  * The result object off a harness's stdout, or null.
  *
- * The last JSON object in the stream rather than the whole of it: `--output-format
- * json` prints one object, but anything the harness or a wrapper writes before it
- * would otherwise make the whole read fail, and a failure to parse is reported as
- * `unreadable` — a much louder answer than it deserves.
+ * **Only an object that says `type: "result"`**, the last such line in the
+ * output. A session's stdout is a stream of JSON lines — every message and tool
+ * call, then the result — and a session killed or crashed part-way through its
+ * last line leaves dozens of complete earlier ones. Accepting the last line that
+ * parses would read one of those as the result, find no `is_error` on it, and
+ * record a crashed session as `done` with no cost and no words. The single
+ * object `--output-format json` prints carries the same type, so the rule holds
+ * under either format.
  */
 export function resultObject(stdout: string): Record<string, unknown> | null {
   const text = stdout.trim();
   if (text === "") return null;
   try {
     const whole: unknown = JSON.parse(text);
-    if (isRecord(whole)) return whole;
+    if (isResult(whole)) return whole;
   } catch {
-    // Not one object; try the last line, which is where a result lands when
-    // something has printed ahead of it.
+    // Not one object; read it line by line from the end, which is where the
+    // result lands.
   }
   const lines = text.split(/\r?\n/).filter((l) => l.trim() !== "");
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     try {
       const value: unknown = JSON.parse(lines[i]);
-      if (isRecord(value)) return value;
+      if (isResult(value)) return value;
     } catch {
       // Not this line either.
     }
   }
   return null;
+}
+
+/**
+ * The servers a session was handed that never connected, read off the
+ * `system/init` line its stream opens with, in the order that line lists them.
+ *
+ * **`failed` and `needs-auth` count, and `pending` does not.** A server can be
+ * listed `pending` at init while it is still starting, and one that then
+ * connects is a session that worked, so the absence of `connected` is not a
+ * failure. `needs-auth` is how the harness lists an HTTP server that refused
+ * its credential, which is what a key renewed or revoked under a running
+ * runner looks like, and it never connects in a session nobody can sign in to.
+ *
+ * This is the fact the result object cannot carry: a session whose server never
+ * connected has no tools from it, so nothing was refused, and every field on the
+ * result says it succeeded.
+ *
+ * @returns the names, or an empty list when the stream holds no init line
+ */
+const NOT_CONNECTED = ["failed", "needs-auth"];
+
+export function serversFailed(stdout: string): string[] {
+  for (const line of stdout.split(/\r?\n/)) {
+    // The init line is the first thing the session writes after any hooks, and
+    // a cheap test spares parsing every tool result in a long session.
+    if (!line.includes('"init"')) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isRecord(value) || value.type !== "system" || value.subtype !== "init") continue;
+    if (!Array.isArray(value.mcp_servers)) return [];
+    return value.mcp_servers.flatMap((server: unknown) =>
+      isRecord(server) && NOT_CONNECTED.includes(server.status as string) && typeof server.name === "string" ? [server.name] : [],
+    );
+  }
+  return [];
+}
+
+/**
+ * The sentence for a session one of whose servers never connected. It names the
+ * workspace server apart from the connectors, because only the workspace server
+ * leaves the session with nothing to be doing.
+ */
+export function serversFailedMessage(failed: readonly string[]): string {
+  const workspace = failed.includes(MCP_SERVER_NAME);
+  const others = failed.filter((name) => name !== MCP_SERVER_NAME);
+  const what = workspace
+    ? others.length === 0
+      ? "The session never connected to the workspace server, so it could not read its instruction's subject or report what it did."
+      : `The session never connected to the workspace server or to ${others.length === 1 ? "its connector" : "its connectors"} ${nameList(others)}, so it could not read its instruction's subject or report what it did.`
+    : `The session never connected to ${others.length === 1 ? "its connector" : "its connectors"} ${nameList(others)}, and ran without ${others.length === 1 ? "it" : "them"}.`;
+  return what;
 }
 
 /** What the runner knows about a session that the harness's own output does not say. */
@@ -304,9 +371,32 @@ function killedMessage(end: SessionEnd): string {
  * a wall clock that fired is a timeout whatever the output says; a result object
  * is the answer whether the exit code agrees or not; a clean exit with no result
  * object is loud rather than successful; and a dirty exit with no result object
- * is a failure whose only words are the harness's stderr.
+ * is a failure whose only words are the harness's stderr. A server that never
+ * connected is read last, over whichever of those the session reached.
  */
 export function readOutcome(end: SessionEnd): Outcome {
+  const outcome = readEnding(end);
+  // **A server that never connected fails a session that reports success, and
+  // leads the account of one that failed anyway.** An ending the runner caused
+  // (a stop, a kill, the wall clock) is a fact about the ending rather than the
+  // work, so it stands as it is. A session that failed on its own keeps its own
+  // diagnosis — a credential hint, a refusal, the harness's stderr — after the
+  // sentence, since the missing server is the likelier cause but not the only
+  // one. A failed workspace server is read as the key, as a refused workspace
+  // tool is, so the caller reads the key again before the next unit.
+  if (outcome.kind === "stopped" || outcome.kind === "killed" || outcome.kind === "timed-out") return outcome;
+  const failed = serversFailed(end.stdout);
+  if (failed.length === 0) return outcome;
+  const sentence = serversFailedMessage(failed);
+  const workspaceToolsRefused = outcome.workspaceToolsRefused || failed.includes(MCP_SERVER_NAME);
+  if (outcome.kind === "done") {
+    return { ...outcome, kind: "failed", workspaceToolsRefused, message: outcome.message === "" ? sentence : `${sentence} It said: ${outcome.message}` };
+  }
+  return { ...outcome, kind: "failed", workspaceToolsRefused, message: `${sentence} ${outcome.message}` };
+}
+
+/** What became of one session, read off its ending and its result object alone. */
+function readEnding(end: SessionEnd): Outcome {
   const object = resultObject(end.stdout);
   const base = {
     sessionId: object ? textOrNull(object.session_id) : null,
@@ -315,7 +405,8 @@ export function readOutcome(end: SessionEnd): Outcome {
     durationMs: object ? numberOrNull(object.duration_ms) : null,
     exitCode: end.exitCode,
     signal: end.signal,
-    // False for every branch but the one that sets it, below.
+    // False for every branch but the one that sets it, below, and a server
+    // that never connected, which `readOutcome` adds.
     workspaceToolsRefused: false,
   };
 

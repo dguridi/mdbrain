@@ -176,7 +176,7 @@ describe("as: the identity, shared by both modes", () => {
     // green while an unattended session somebody gave a budget runs with none.
     expect(print.args).not.toContain("--max-turns");
     expect(print.args[print.args.indexOf("--max-budget-usd") + 1]).toBe("0.5");
-    expect(print.args[print.args.indexOf("--output-format") + 1]).toBe("json");
+    expect(print.args[print.args.indexOf("--output-format") + 1]).toBe("stream-json");
   });
 
   it("125-S5: the machine's own account removes ANTHROPIC_API_KEY from an interactive child", () => {

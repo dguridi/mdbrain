@@ -17,20 +17,21 @@
 // every grep of it count them twice.
 //
 // **What redraws, and on what.** Every value here changes only when an event
-// says so; `applyEvent` is the whole of that. Two things on screen move without
-// an event: the spinner's frame, and the second hand of the countdown. Both are
-// renderings of a value that did arrive as an event — the runner said which
-// agents are running and where it is between polls, and the clock only supplies
-// the animation and the subtraction. The rule is that the *rendering* may be
+// says so; `applyEvent` is the whole of that. Some things on screen move without
+// an event: the spinner's frame, the second hand of the countdown, and the ages
+// beside runs and tool calls. Each is a rendering of a value that did arrive as
+// an event — the runner said which agents are running, where it is between
+// polls, and when each thing happened — and the clock only supplies the
+// animation and the subtraction. The rule is that the *rendering* may be
 // timer-driven and the *runner's state* may not, and anything else moving on a
 // timer is a defect.
 //
-// **What the spinner attests.** `--output-format json` means the harness says
-// nothing at all until it is done, so a running session is opaque from outside: a
-// spinner says the process is alive and says nothing about progress. It reads as
-// *working*, which is why that is written down here and in the spec rather than
-// left to be discovered by somebody watching it spin on a stuck session — the
-// wall clock is what ends one of those, and the spinner was never watching it.
+// **What the spinner attests, and what the activity line adds.** The spinner
+// says the process is alive and nothing about progress. The activity line beside
+// it says which tool call the session last started and how long ago, which is
+// the first thing on the row that can tell a working session from a stuck one —
+// but only as a fact for a person to read. Nothing here acts on it: the wall
+// clock is still what ends a stuck session.
 
 import type { OutcomeKind } from "./outcome.ts";
 import type { InFlightRecord } from "./inflight.ts";
@@ -92,6 +93,23 @@ export interface AgentRow {
   claim: string | null;
   /** When that session started, as its `start` event was stamped; null when none is running. */
   startedAt: Date | null;
+  /**
+   * What that session last said it was doing, or null when it has said nothing
+   * yet or none is running. Cleared on every `start`, so a new session never
+   * inherits the last one's tool call.
+   */
+  activity: SessionActivityRow | null;
+}
+
+/**
+ * The running session's latest tool call, the running count, and when the
+ * call arrived — the `activity` event's own stamp, so how long ago it was is a
+ * subtraction the screen does and this reducer stays clockless.
+ */
+export interface SessionActivityRow {
+  label: string;
+  toolCalls: number;
+  at: Date;
 }
 
 /** One finished session, as the view remembers it. */
@@ -316,7 +334,7 @@ function withRow(state: ViewState, agent: string, change: (row: AgentRow) => Age
   });
   // An event about an agent the view has not been told about is still drawn:
   // silence about an agent is the one thing this roster exists to prevent.
-  if (!found) agents.push(change({ agent, state: "idle", note: null, queued: 0, claim: null, startedAt: null }));
+  if (!found) agents.push(change({ agent, state: "idle", note: null, queued: 0, claim: null, startedAt: null, activity: null }));
   return { ...state, agents };
 }
 
@@ -360,7 +378,15 @@ export function applyEvent(state: ViewState, event: RunEvent, at: Date): ViewSta
         note: workingLine(event, at),
         claim: event.claim,
         startedAt: at,
+        activity: null,
       }));
+    case "activity":
+      // Only onto the session it is about. A line read as a session was ending
+      // can arrive after the next unit's `start`, and drawn there it would put
+      // the last session's tool call on the new one.
+      return state.agents.some((row) => row.agent === event.agent && row.state === "running" && row.claim === event.claim)
+        ? withRow(state, event.agent, (row) => ({ ...row, activity: { label: event.label, toolCalls: event.toolCalls, at } }))
+        : state;
     case "done": {
       const next = withRow(state, event.agent, (row) => ({
         ...row,
@@ -369,6 +395,7 @@ export function applyEvent(state: ViewState, event: RunEvent, at: Date): ViewSta
         queued: Math.max(0, row.queued - 1),
         claim: null,
         startedAt: null,
+        activity: null,
       }));
       const run: RecentRun = {
         agent: event.agent,
@@ -392,6 +419,7 @@ export function applyEvent(state: ViewState, event: RunEvent, at: Date): ViewSta
         queued: Math.max(0, row.queued - 1),
         claim: null,
         startedAt: null,
+        activity: null,
       }));
       return {
         ...next,

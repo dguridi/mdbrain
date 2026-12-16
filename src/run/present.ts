@@ -131,6 +131,20 @@ export type RunEvent =
    * lines are a log a person greps, and `runs.jsonl` holds the whole of it
    * beside them. The live view is what the field is for.
    */
+  /**
+   * What a running session is doing: the last tool call it started, and how
+   * many it has started so far. The moment it arrived is the envelope's stamp.
+   *
+   * **The screen draws it and no line prints it**, as for `phase`. A session
+   * makes about two tool calls a second when it is busy, so a line per call
+   * would fill a service manager's log at a hundred lines a minute per agent,
+   * and the whole of it is already in the harness's own transcript, named by
+   * the claim. **One kind and not one per thing the stream says**: the view
+   * needs *the latest, and when*, and which harness line produced it is
+   * decided once at the edge, so a harness that adds a line type moves no
+   * contract both presenters share.
+   */
+  | { kind: "activity"; agent: string; claim: string; label: string; toolCalls: number }
   | { kind: "done"; agent: string; claim: string; ms: number; costUsd: number | null; turns: number | null; message: string }
   | { kind: "failed"; agent: string; claim: string; outcome: OutcomeKind; ms: number; message: string }
   /** Where the runner is between polls. The screen draws it; no line prints it. */
@@ -376,6 +390,10 @@ export function plainLine(stamped: StampedEvent): string | null {
     case "phase":
       // Nothing. A countdown is a screen's business, and the line for a poll is
       // the `poll` event, when it happens.
+      return null;
+    case "activity":
+      // Nothing, for the reason the event gives: at a line per tool call it
+      // would bury every line a person reads the log for.
       return null;
     case "day":
       return line("day", event.date);

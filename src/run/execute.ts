@@ -105,6 +105,130 @@ export interface SessionRequest {
    * for a session that never ran would offer a transcript that does not exist.
    */
   onSpawned?: (pid: number | undefined) => void;
+  /**
+   * Called with each whole line of the session's stdout as it arrives, the
+   * newline removed, and with a last line that has none when the session
+   * closes. stdout is still kept whole for the outcome; this is a second reader
+   * of the same bytes, not a replacement for the first.
+   *
+   * **A throw here is swallowed.** What a line says is for the live view, and a
+   * reader that broke on a line it did not expect must not end, or hang, the
+   * session it was only watching.
+   */
+  onLine?: (line: string) => void;
+}
+
+/**
+ * Splits a byte stream into lines, decoding each only once it is whole.
+ *
+ * **Framed on the bytes and never on decoded chunks**, for the reason stdout is
+ * kept as bytes below: a chunk boundary can fall inside a UTF-8 sequence, and a
+ * chunk decoded on its own turns that one character into two replacement
+ * characters while `JSON.parse` still succeeds on the result. A newline byte
+ * never occurs inside a multi-byte sequence, so a line cut at one is always
+ * whole.
+ *
+ * @param emit called with each line, without its newline or a trailing `\r`
+ * @returns `push` for each chunk, and `flush` for a last line with no newline
+ */
+export function lineFramer(emit: (line: string) => void): { push(chunk: Buffer): void; flush(): void } {
+  let pending: Buffer = Buffer.alloc(0);
+  const send = (bytes: Buffer) => {
+    const line = bytes.toString("utf8").replace(/\r$/, "");
+    if (line !== "") emit(line);
+  };
+  return {
+    push(chunk) {
+      pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
+      let start = 0;
+      let end = pending.indexOf(0x0a, start);
+      while (end !== -1) {
+        send(pending.subarray(start, end));
+        start = end + 1;
+        end = pending.indexOf(0x0a, start);
+      }
+      pending = start === 0 ? pending : pending.subarray(start);
+    },
+    flush() {
+      if (pending.length > 0) send(pending);
+      pending = Buffer.alloc(0);
+    },
+  };
+}
+
+/** How much of the start of a session's stdout is kept: room for the init line, which is about 7 KB, and any hook lines before it. */
+export const STDOUT_HEAD_BYTES = 256 * 1024;
+
+/** How much of the end of a session's stdout is kept: room for the result object, whose `result` is the agent's whole closing report. */
+export const STDOUT_TAIL_BYTES = 4 * 1024 * 1024;
+
+/**
+ * A session's stdout, kept at both ends and dropped in the middle once it is
+ * longer than the two together.
+ *
+ * **Bounded because a stream is not one object.** Every message and every tool
+ * result passes through stdout, so a long session that reads large files would
+ * otherwise be held whole for its life, per running agent, and past the
+ * runtime's longest string the decode at the end throws in a handler where
+ * nothing catches it. The outcome reads only the two ends: the init line at the
+ * start and the result object at the end.
+ *
+ * **Cut on newlines**, so what is kept is whole lines: a cut inside a line
+ * would leave half a JSON object, and inside a character a replacement mark.
+ *
+ * @returns `push` for each chunk, `text` for what was kept, decoded once, and
+ *   `held` for how many bytes are held now, which is what the bound is for
+ */
+export function keptOutput(
+  headLimit = STDOUT_HEAD_BYTES,
+  tailLimit = STDOUT_TAIL_BYTES,
+): { push(chunk: Buffer): void; text(): string; held(): number } {
+  const head: Buffer[] = [];
+  let headBytes = 0;
+  let headFull = false;
+  let tail: Buffer[] = [];
+  let tailBytes = 0;
+  let dropped = false;
+  return {
+    push(chunk) {
+      if (!headFull) {
+        const room = headLimit - headBytes;
+        if (chunk.length <= room) {
+          head.push(chunk);
+          headBytes += chunk.length;
+          return;
+        }
+        head.push(chunk.subarray(0, room));
+        headBytes += room;
+        headFull = true;
+        chunk = chunk.subarray(room);
+      }
+      tail.push(chunk);
+      tailBytes += chunk.length;
+      while (tailBytes - tail[0].length >= tailLimit) {
+        tailBytes -= tail[0].length;
+        tail = tail.slice(1);
+        dropped = true;
+      }
+    },
+    held() {
+      return headBytes + tailBytes;
+    },
+    text() {
+      const start = Buffer.concat(head);
+      const end = Buffer.concat(tail);
+      if (!dropped && end.length <= tailLimit) return Buffer.concat([start, end]).toString("utf8");
+      // Something between the two was let go: keep each end's whole lines only.
+      const headCut = start.lastIndexOf(0x0a);
+      const tailFrom = end.length - tailLimit;
+      const tailCut = end.indexOf(0x0a, Math.max(0, tailFrom));
+      const kept = [
+        headCut === -1 ? Buffer.alloc(0) : start.subarray(0, headCut + 1),
+        tailCut === -1 ? Buffer.alloc(0) : end.subarray(tailCut + 1),
+      ];
+      return Buffer.concat(kept).toString("utf8");
+    },
+  };
 }
 
 /** The pieces a test stands in for, so none of this needs a real harness. */
@@ -187,9 +311,10 @@ export type ServerCheck = { kind: "states"; states: ServerStates } | { kind: "un
  *
  * **Not detached, unlike an unattended session.** A check runs while the
  * command that started it is still starting, before any handler for an
- * interrupt exists; left in the terminal's own process group, Ctrl-C reaches
- * the child as it reaches the parent, rather than leaving a session behind
- * that goes on to ask its question.
+ * interrupt exists. On POSIX, left in the terminal's own process group, Ctrl-C
+ * reaches the child as it reaches the parent. On Windows the hidden console
+ * may keep the interrupt from it; a check left behind that way has one short
+ * question to ask and ends by itself, which is the most an orphan costs.
  *
  * @returns what was learned — never a rejection
  */
@@ -262,9 +387,11 @@ export function checkServers(request: ServerCheckRequest, given: Partial<Execute
 /**
  * Run one harness session to its end.
  *
- * stdout is captured whole because the result object is one object at the end of
- * it; stderr is captured because it is the only thing a harness that died
- * without printing a result has to say.
+ * stdout is kept at both ends (`keptOutput`) because the outcome is read off
+ * them — the server states on its first lines and the result object on its last
+ * — and is also handed line by line to `onLine` as it arrives; stderr is
+ * captured because it is the only thing a harness that died without printing a
+ * result has to say.
  *
  * @param given whichever edges the caller holds an answer for; the rest are
  *   the process's own. The runner hands in the platform it wired its signals
@@ -328,7 +455,7 @@ export function runSession(request: SessionRequest, given: Partial<ExecuteDeps> 
     // `result` text, which routinely carries em dashes and quotes. `JSON.parse`
     // still succeeds on the mangled string, so the corruption would be silent
     // rather than loud.
-    const stdoutChunks: Buffer[] = [];
+    const stdout = keptOutput();
     const stderrChunks: Buffer[] = [];
     let timedOut = false;
     let stoppedBy: SessionEnding["stoppedBy"] = null;
@@ -336,8 +463,23 @@ export function runSession(request: SessionRequest, given: Partial<ExecuteDeps> 
     let settled = false;
     let hardKill: ReturnType<typeof setTimeout> | null = null;
 
+    const onLine = request.onLine;
+    const lines =
+      onLine === undefined
+        ? null
+        : lineFramer((line) => {
+            try {
+              onLine(line);
+            } catch {
+              // Only a reader; see `SessionRequest.onLine`.
+            }
+          });
+
     child.on("spawn", () => request.onSpawned?.(child.pid));
-    child.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout.push(chunk);
+      lines?.push(chunk);
+    });
     child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
 
     /**
@@ -418,8 +560,9 @@ export function runSession(request: SessionRequest, given: Partial<ExecuteDeps> 
       // would die with nothing anywhere to say why.
       if (hardKill !== null) clearTimeout(hardKill);
       unregister?.();
+      lines?.flush();
       resolve({
-        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stdout: stdout.text(),
         stderr: Buffer.concat(stderrChunks).toString("utf8"),
         exitCode,
         timedOut,

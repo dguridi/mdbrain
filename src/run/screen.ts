@@ -39,6 +39,7 @@ import {
   pickedSession,
   type AgentRow,
   type RecentRun,
+  type SessionActivityRow,
   type Selection,
   type ViewState,
 } from "./view.ts";
@@ -221,17 +222,35 @@ export function connectionRow(
 export const ENDING_BY_YOU = "ending (killed by you)";
 
 /**
+ * What a running session last said it was doing: its latest tool call, how long
+ * ago that call started, and how many it has made.
+ *
+ * The age is the clock's subtraction from the moment the `activity` event was
+ * stamped, as a recent run's age is, and it is the part that does the work: a
+ * call that started seconds ago is a session working, and one that started
+ * twenty minutes ago is either a long command or a session worth a look.
+ *
+ * @param now the moment to read the age against
+ */
+export function activityText(activity: SessionActivityRow, now: number): string {
+  const calls = `${activity.toolCalls} tool call${activity.toolCalls === 1 ? "" : "s"}`;
+  return `${activity.label}, ${durationText(Math.max(0, now - activity.at.getTime()))} ago · ${calls}`;
+}
+
+/**
  * One agent's row: its state, the spinner when it is running, and what it is doing.
  *
  * @param picked whether the cursor is on this row's session, marked in the
  *   gutter as a picked recent run is
  * @param ending whether the person has confirmed a kill of this row's session
+ * @param now the moment the activity's age is read against
  */
-function agentLine(row: AgentRow, width: number, picked: boolean, ending: boolean): ReactElement {
+function agentLine(row: AgentRow, width: number, picked: boolean, ending: boolean, now: number): ReactElement {
   const trailing: string[] = [];
   if (ending) trailing.push(ENDING_BY_YOU);
   if (row.queued > 0) trailing.push(`${row.queued} waiting`);
   if (row.note !== null) trailing.push(row.note);
+  if (row.state === "running" && row.activity !== null) trailing.push(activityText(row.activity, now));
   return h(
     Box,
     { key: row.agent },
@@ -354,6 +373,11 @@ function runningDetail(row: AgentRow, now: number, ending: boolean): ReactElemen
       `  ${row.agent}  ${ending ? `${ENDING_BY_YOU} · ` : ""}running ${ranFor(row, now)}  claim ${shortClaim(row.claim ?? "")}`,
     ),
     h(Text, { key: "detail-working", dimColor: true }, `  ${row.note ?? "(nothing said about the work)"} · ${queued}`),
+    h(
+      Text,
+      { key: "detail-activity", dimColor: true },
+      `  ${row.activity === null ? "no tool call yet" : `last: ${activityText(row.activity, now)}`}`,
+    ),
   ];
 }
 
@@ -426,7 +450,7 @@ export function liveView(state: ViewState, frame: ScreenFrame): ReactElement {
     for (const row of state.agents) {
       const onRow = picked !== null && picked.kind === "running" && picked.row.agent === row.agent;
       const killing = row.state === "running" && row.claim !== null && ending.has(row.claim);
-      children.push(agentLine(row, width, onRow, killing));
+      children.push(agentLine(row, width, onRow, killing, now));
     }
   }
 
@@ -565,7 +589,14 @@ function LiveScreen({ state, onRequest }: ScreenProps): ReactElement {
   const deadline = state.poll.kind === "waiting" ? state.poll.at : null;
   // A picked or asked-about running session counts too: its detail and a kill
   // question both say how long it has run, the same subtraction a run's age is.
-  const ticking = deadline !== null || state.recent.length > 0 || confirming !== null || pickedSession(state, selection)?.kind === "running";
+  // So does a running session that has said what it is doing, whose row says
+  // how long ago.
+  const ticking =
+    deadline !== null ||
+    state.recent.length > 0 ||
+    confirming !== null ||
+    pickedSession(state, selection)?.kind === "running" ||
+    state.agents.some((row) => row.state === "running" && row.activity !== null);
   const stillRunning = (claim: string) => state.agents.some((row) => row.state === "running" && row.claim === claim);
 
   // **The question closes by itself when its session ends first**, and says so.
