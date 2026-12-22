@@ -108,7 +108,7 @@ export interface SessionRequest {
   /**
    * Called with each whole line of the session's stdout as it arrives, the
    * newline removed, and with a last line that has none when the session
-   * closes. stdout is still kept whole for the outcome; this is a second reader
+   * closes. stdout is still kept, at both ends, for the outcome; this is a second reader
    * of the same bytes, not a replacement for the first.
    *
    * **A throw here is swallowed.** What a line says is for the live view, and a

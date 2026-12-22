@@ -12,8 +12,9 @@
 // are offered**: the right that governs adding and deleting an agent in the app
 // is the right that governs appearing in this picker, and it is also what
 // decides whether the server will mint the agent a key — so an agent that
-// cannot be run is not on the list, and the ones left out are counted out loud
-// rather than silently dropped. **A credential variable that is not
+// cannot be run is not on the list, and the ones left out are left out in
+// silence, since what another organization holds is not this account's to
+// learn. **A credential variable that is not
 // set in this shell is warned about, not refused**: it may well be set in the
 // shell `run` is started from, and refusing would force the two commands to
 // share a shell. **A configured agent the roster no longer holds is still
@@ -148,6 +149,14 @@ export function ownedOrganizations(organizations: Organization[], memberships: M
  * manage — which is the same list the app's settings would let it change, and
  * the same one the server will mint a key for. Offering more would be offering
  * agents that cannot be run.
+ *
+ * **What is left out is left out in silence.** Nothing here counts or names the
+ * agents of organizations this account does not own: what another organization
+ * holds is that organization's business, and a count of its agents tells a person
+ * something about it that the app's own settings would not. That includes an
+ * agent whose organization the read did not return at all: ownership is decided
+ * from the organizations read, so such an agent can never be one this account
+ * may run, and the disagreement between the two reads is `whoami`'s to report.
  */
 export function rosterAgents(organizations: Organization[], agents: Agent[]): RosterAgent[] {
   const orgName = new Map(organizations.map((o) => [o.id, o.name]));
@@ -178,32 +187,6 @@ export function organizationsWithoutAgents(organizations: Organization[], agents
     .filter((o) => !withAgents.has(o.id))
     .map((o) => o.name)
     .sort(compareNames);
-}
-
-/**
- * The sentence naming agents the account can see but not manage, or null when
- * there are none.
- *
- * The filter above is a silence otherwise, and in a list somebody is choosing
- * from that is the one thing it must not be: an agent missing because it
- * belongs to somebody else's organization looks exactly like an agent that does
- * not exist, and the person is here precisely to find it.
- *
- * **The picker is the only caller, and `whoami` deliberately is not.** The same
- * filter runs there, but that command answers which agents this machine may
- * run, and a count of the ones it may not is an answer to a question nobody
- * asked. Two surfaces over one filter are allowed to say different amounts
- * about it; what they may not do is list different agents.
- *
- * It takes the count already worked out rather than the two totals to subtract,
- * so the subtraction stays with the caller that knows which two numbers it
- * means.
- */
-export function withheldAgentsLine(withheld: number): string | null {
-  if (withheld < 1) return null;
-  return withheld === 1
-    ? "One agent is not shown here: it is in an organization you do not own, so you cannot run it."
-    : `${withheld} agents are not shown here: they are in organizations you do not own, so you cannot run them.`;
 }
 
 /**

@@ -85,8 +85,6 @@ export interface ScreenPlan {
   choices: AgentChoices;
   /** Organizations the account is in that hold no agent, named so their absence from the list is not silence. */
   emptyOrganizations: string[];
-  /** Agents this account can see but not manage, counted so their absence is not silence either. */
-  withheld: string | null;
   existing: Config | null;
   /** What a `configure` quit part-way left behind, offered ahead of the config's own values. */
   draft: ConfigureDraft | null;
@@ -946,7 +944,6 @@ function ConfigureScreen({
     if (plan.emptyOrganizations.length > 0) {
       notes.push(h(Text, { key: "empty", dimColor: true }, `No agents yet in: ${plan.emptyOrganizations.join(", ")}.`));
     }
-    if (plan.withheld) notes.push(h(Text, { key: "withheld", dimColor: true }, plan.withheld));
     question = h(
       Box,
       { flexDirection: "column" },

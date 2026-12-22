@@ -66,7 +66,6 @@ import {
   ownedOrganizations,
   rosterAgents,
   summaryLines,
-  withheldAgentsLine,
   type Answers,
   type KeyOutcome,
 } from "../configure/questions.ts";
@@ -313,7 +312,6 @@ export async function runConfigure(deps: ConfigureDeps, context: CommandContext,
   const loadingDraft = loadDraft();
   let roster;
   let emptyOrganizations: string[];
-  let withheld: string | null;
   // Every agent this account can *see*, which is a wider set than the one it may
   // manage. It is what tells a configured entry that has been deleted from an
   // entry whose organization this account no longer owns.
@@ -332,7 +330,6 @@ export async function runConfigure(deps: ConfigureDeps, context: CommandContext,
     const owned = ownedOrganizations(organizations, memberships);
     roster = rosterAgents(owned, agents);
     emptyOrganizations = organizationsWithoutAgents(owned, agents);
-    withheld = withheldAgentsLine(agents.length - roster.length);
     stillVisible = new Set(agents.map((a) => a.id));
     ownsSomething = owned.length > 0;
   } catch (cause) {
@@ -371,7 +368,6 @@ export async function runConfigure(deps: ConfigureDeps, context: CommandContext,
   const plan: ScreenPlan = {
     choices,
     emptyOrganizations,
-    withheld,
     // Every default is looked up by id, and a carry-over is the one change that
     // moves an id, so the screen reads the config with that move already made.
     existing: carriedOver(existing, choices.recreated),

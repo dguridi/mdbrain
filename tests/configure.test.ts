@@ -37,7 +37,6 @@ import {
   pollingChoices,
   rosterAgents,
   summaryLines,
-  withheldAgentsLine,
   type Answers,
   type ConfigureDraft,
   type RosterAgent,
@@ -141,7 +140,7 @@ describe("the roster as the screen offers it", () => {
     ]);
   });
 
-  it("105-S43: only agents in an organization this account owns are offered, and the rest are counted rather than dropped in silence", () => {
+  it("105-S43: only agents in an organization this account owns are offered", () => {
     const orgs = [{ id: "o-mine", name: "mine" }, { id: "o-theirs", name: "theirs" }];
     const memberships = [{ org_id: "o-mine", role: "owner" }, { org_id: "o-theirs", role: "member" }];
     const owned = ownedOrganizations(orgs, memberships);
@@ -155,9 +154,6 @@ describe("the roster as the screen offers it", () => {
     const offered = rosterAgents(owned, all);
     expect(offered.map((a) => a.name)).toEqual(["mine-bot"]);
     expect(organizationsWithoutAgents(owned, all)).toEqual([]);
-    expect(withheldAgentsLine(all.length - offered.length)).toMatch(/^2 agents are not shown/);
-    expect(withheldAgentsLine(1)).toMatch(/^One agent is not shown/);
-    expect(withheldAgentsLine(0)).toBeNull();
   });
 
   it("pre-selects what is configured already", () => {
@@ -652,7 +648,6 @@ describe("the screen", () => {
   const plan = (over: Partial<ScreenPlan> = {}): ScreenPlan => ({
     choices: agentChoices(roster, null),
     emptyOrganizations: [],
-    withheld: null,
     existing: null,
     draft: null,
     currentDirectory: cwd,
@@ -676,14 +671,13 @@ describe("the screen", () => {
   it("121-S3: draws the roster as an arrow-key list, asks the per-agent questions in order, and ends on the ceiling", async () => {
     let done: Answers | null = null;
     const { lastFrame, stdin } = render(
-      configureScreen(plan({ emptyOrganizations: ["quiet org"], withheld: "One agent is not shown here." }), (a) => { done = a; }),
+      configureScreen(plan({ emptyOrganizations: ["quiet org"] }), (a) => { done = a; }),
     );
     await tick();
     expect(lastFrame()).toContain("Which agents does this machine run?");
     expect(lastFrame()).toContain("markdownbrain.ai / dev-bot-mdden");
     expect(lastFrame()).toContain("old-bot (disabled)");
     expect(lastFrame()).toContain("No agents yet in: quiet org.");
-    expect(lastFrame()).toContain("One agent is not shown here.");
     // Space marks the first row, Enter confirms the selection.
     stdin.write(" ");
     await tick();
@@ -2049,10 +2043,13 @@ describe("the command", () => {
     expect(existsSync(configPath())).toBe(false);
   });
 
-  it("105-S43: the screen is told how many agents were withheld, so their absence is not silence", async () => {
+  it("105-S43: an agent in an organization this account does not own is left out in silence, and so is one whose organization was not read", async () => {
     validSession();
     let seen: ScreenPlan | null = null;
     const { context } = io();
+    // `rosterReply` reads o-1 and o-2, and only o-1 is owned here: `their-bot` is
+    // in an organization that was read and is not owned, while `someone-elses-bot`
+    // is in one neither read returns. Each is a different way of being left out.
     await withFetch(
       (url) =>
         url.includes("organization_members")
@@ -2061,6 +2058,7 @@ describe("the command", () => {
             ? new Response(
                 JSON.stringify([
                   { id: "a-1", org_id: "o-1", display_name: "dev-bot-mdden", status: "active", bot_user_id: "u-dev-bot" },
+                  { id: "t-1", org_id: "o-2", display_name: "their-bot", status: "active", bot_user_id: "u-their-bot" },
                   { id: "z-1", org_id: "o-9", display_name: "someone-elses-bot", status: "active", bot_user_id: "u-someone-else" },
                 ]),
                 { status: 200 },
@@ -2070,7 +2068,9 @@ describe("the command", () => {
     );
     const seenPlan = seen as unknown as ScreenPlan;
     expect(seenPlan.choices.options.map((o) => o.name)).toEqual(["dev-bot-mdden"]);
-    expect(seenPlan.withheld).toMatch(/One agent is not shown/);
+    expect(JSON.stringify(seenPlan)).not.toContain("their-bot");
+    expect(JSON.stringify(seenPlan)).not.toContain("someone-elses-bot");
+    expect(JSON.stringify(seenPlan)).not.toMatch(/not shown|do not own/);
   });
 
   it("105-S49: the draft is offered on the way in and forgotten once the file is written", async () => {

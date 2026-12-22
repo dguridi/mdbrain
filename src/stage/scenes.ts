@@ -150,7 +150,6 @@ export function configurePlan(): ScreenPlan {
   return {
     choices: agentChoices(STAGED_ROSTER, null),
     emptyOrganizations: [],
-    withheld: null,
     existing: null,
     draft: null,
     currentDirectory: STAGED_CHECKOUT,
