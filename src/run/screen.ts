@@ -240,6 +240,16 @@ export function activityText(activity: SessionActivityRow, now: number): string 
 /**
  * One agent's row: its state, the spinner when it is running, and what it is doing.
  *
+ * **A running row opens with how long its session has run.** It comes first
+ * because how long is the one figure on the row a person reads to decide
+ * whether a session is worth a look, and first is what is read first. A long
+ * row wraps in a narrow terminal rather than being cut, so nothing is lost.
+ * It is also kept apart from the note's *waited*, which is fixed at the start
+ * and reads as the same figure when the two sit side by side. It is `ranFor`,
+ * the figure the detail block and the kill question show, so the three never
+ * disagree. A running row with no `start` event read yet has no moment to count
+ * from and says nothing about it.
+ *
  * @param picked whether the cursor is on this row's session, marked in the
  *   gutter as a picked recent run is
  * @param ending whether the person has confirmed a kill of this row's session
@@ -247,6 +257,7 @@ export function activityText(activity: SessionActivityRow, now: number): string 
  */
 function agentLine(row: AgentRow, width: number, picked: boolean, ending: boolean, now: number): ReactElement {
   const trailing: string[] = [];
+  if (row.state === "running" && row.startedAt !== null) trailing.push(`running ${ranFor(row, now)}`);
   if (ending) trailing.push(ENDING_BY_YOU);
   if (row.queued > 0) trailing.push(`${row.queued} waiting`);
   if (row.note !== null) trailing.push(row.note);
@@ -589,14 +600,14 @@ function LiveScreen({ state, onRequest }: ScreenProps): ReactElement {
   const deadline = state.poll.kind === "waiting" ? state.poll.at : null;
   // A picked or asked-about running session counts too: its detail and a kill
   // question both say how long it has run, the same subtraction a run's age is.
-  // So does a running session that has said what it is doing, whose row says
-  // how long ago.
+  // So does every running session whose start was read, whose row says how
+  // long it has run, and how long ago its last tool call started.
   const ticking =
     deadline !== null ||
     state.recent.length > 0 ||
     confirming !== null ||
     pickedSession(state, selection)?.kind === "running" ||
-    state.agents.some((row) => row.state === "running" && row.activity !== null);
+    state.agents.some((row) => row.state === "running" && (row.startedAt !== null || row.activity !== null));
   const stillRunning = (claim: string) => state.agents.some((row) => row.state === "running" && row.claim === claim);
 
   // **The question closes by itself when its session ends first**, and says so.

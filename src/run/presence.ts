@@ -16,8 +16,14 @@
 // So the input is a *desired set*, recomputed from the flags after anything
 // changes, rather than a stream of transitions. The linger below is what absorbs
 // the momentary false between two units of one stretch.
+//
+// **The entry also says which unit the agent is on.** Membership follows the
+// stretch, but the work does not: a unit that starts inside the previous one's
+// linger keeps the session standing and must still change what the roster says
+// the agent is doing. That is the `announce` action, the one change that is
+// neither a join nor a leave.
 
-import { botPresencePayload, type BotPresencePayload } from "@markdown-den/collab-core";
+import { botPresencePayload, type BotPresencePayload, type BotPresenceWork } from "@markdown-den/collab-core";
 
 /**
  * How long an agent stays in the roster after its last unit ends.
@@ -31,16 +37,29 @@ import { botPresencePayload, type BotPresencePayload } from "@markdown-den/colla
 export const PRESENCE_LINGER_MS = 5_000;
 
 /**
- * The agent's presence payload, with no file.
+ * The agent's presence payload, with no file, carrying the unit it is on.
  *
  * **Null is deliberate rather than missing.** A harness session's wall-clock is
  * mostly thinking, reading and running tests, which is not a place in a
  * document — and the file tree skips any session whose file is null, so this is
  * exactly what puts the agent in the roster and no dot on the tree. Everything
  * else, the colour included, comes from the builder both publishers share.
+ *
+ * @param work the unit being run, or null when the runner has none to name
  */
-export function presencePayload(sessionKey: string, userId: string, name: string): BotPresencePayload {
-  return botPresencePayload({ sessionKey, userId, name, activeFileId: null });
+export function presencePayload(
+  sessionKey: string,
+  userId: string,
+  name: string,
+  work: BotPresenceWork | null = null,
+): BotPresencePayload {
+  return botPresencePayload({ sessionKey, userId, name, activeFileId: null, work });
+}
+
+/** Whether two units are the same one, as a reader of the roster would draw them. */
+export function sameWork(a: BotPresenceWork | null, b: BotPresenceWork | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.kind === b.kind && a.fileId === b.fileId && a.startedAt === b.startedAt;
 }
 
 /**
@@ -61,6 +80,21 @@ export interface PresenceEntry {
   workspace: string;
   /** The moment the linger runs out, or null while the agent is still working. */
   leaveAt: number | null;
+  /**
+   * The unit last announced for this entry.
+   *
+   * **Kept through the linger**, so the roster goes on naming the finished unit
+   * for up to {@link PRESENCE_LINGER_MS} more, until the next unit's announce or
+   * the leave. Clearing it at the unit's end would cost one broadcast per unit and
+   * make the row flicker between two back-to-back units.
+   */
+  work: BotPresenceWork | null;
+}
+
+/** What should be true of one agent: the brain it belongs in, and its unit. */
+export interface DesiredPresence {
+  workspace: string;
+  work: BotPresenceWork | null;
 }
 
 /** Every agent this runner is publishing for, by its configured name. */
@@ -68,8 +102,10 @@ export type PresenceLedger = ReadonlyMap<string, PresenceEntry>;
 
 /** What the socket has to do about a change. */
 export type PresenceAction =
-  | { kind: "join"; agent: string; workspace: string }
-  | { kind: "leave"; agent: string; workspace: string };
+  | { kind: "join"; agent: string; workspace: string; work: BotPresenceWork | null }
+  | { kind: "leave"; agent: string; workspace: string }
+  /** Same brain, different unit: replace the payload and broadcast it once. */
+  | { kind: "announce"; agent: string; workspace: string; work: BotPresenceWork | null };
 
 /** A ledger publishing for nobody. */
 export const emptyLedger: PresenceLedger = new Map<string, PresenceEntry>();
@@ -83,13 +119,13 @@ export const emptyLedger: PresenceLedger = new Map<string, PresenceEntry>();
  * decides whether an agent is present.
  *
  * @param ledger where the runner currently stands
- * @param desired the agent → brain of every agent whose `running` flag is set
+ * @param desired the brain and unit of every agent whose `running` flag is set
  * @param now epoch milliseconds, the caller's clock
  * @returns the new ledger and what the socket must do, in the order to do it
  */
 export function reconcile(
   ledger: PresenceLedger,
-  desired: ReadonlyMap<string, string>,
+  desired: ReadonlyMap<string, DesiredPresence>,
   now: number,
 ): { ledger: PresenceLedger; actions: PresenceAction[]; nextDeadline: number | null } {
   const next = new Map<string, PresenceEntry>();
@@ -97,10 +133,15 @@ export function reconcile(
 
   for (const [agent, entry] of ledger) {
     const wanted = desired.get(agent);
-    if (wanted === entry.workspace) {
+    if (wanted !== undefined && wanted.workspace === entry.workspace) {
       // Still working, in the same brain. A linger in flight is cancelled, which
-      // is what keeps a stretch of queued units one unbroken session.
-      next.set(agent, { workspace: entry.workspace, leaveAt: null });
+      // is what keeps a stretch of queued units one unbroken session. A unit that
+      // is not the one last announced is announced, without a rejoin: this is
+      // the unit that starts inside the previous one's linger.
+      if (!sameWork(wanted.work, entry.work)) {
+        actions.push({ kind: "announce", agent, workspace: entry.workspace, work: wanted.work });
+      }
+      next.set(agent, { workspace: entry.workspace, leaveAt: null, work: wanted.work });
       continue;
     }
     if (wanted !== undefined) {
@@ -108,12 +149,12 @@ export function reconcile(
       // to bridge a gap in one roster, and sitting in the old brain's roster
       // while working in another would be a claim about the wrong place.
       actions.push({ kind: "leave", agent, workspace: entry.workspace });
-      actions.push({ kind: "join", agent, workspace: wanted });
-      next.set(agent, { workspace: wanted, leaveAt: null });
+      actions.push({ kind: "join", agent, workspace: wanted.workspace, work: wanted.work });
+      next.set(agent, { workspace: wanted.workspace, leaveAt: null, work: wanted.work });
       continue;
     }
     if (entry.leaveAt === null) {
-      next.set(agent, { workspace: entry.workspace, leaveAt: now + PRESENCE_LINGER_MS });
+      next.set(agent, { ...entry, leaveAt: now + PRESENCE_LINGER_MS });
       continue;
     }
     if (now < entry.leaveAt) {
@@ -123,10 +164,10 @@ export function reconcile(
     actions.push({ kind: "leave", agent, workspace: entry.workspace });
   }
 
-  for (const [agent, workspace] of desired) {
+  for (const [agent, { workspace, work }] of desired) {
     if (next.has(agent)) continue;
-    actions.push({ kind: "join", agent, workspace });
-    next.set(agent, { workspace, leaveAt: null });
+    actions.push({ kind: "join", agent, workspace, work });
+    next.set(agent, { workspace, leaveAt: null, work });
   }
 
   // When the next linger runs out, so the caller can set one timer rather than
@@ -146,6 +187,8 @@ export interface RunningAgent {
   running: boolean;
   /** The brain of the unit being run, which is where presence belongs. */
   workspace: string | null;
+  /** The unit being run, as the roster names it, or null when there is none. */
+  work?: BotPresenceWork | null;
 }
 
 /**
@@ -157,13 +200,28 @@ export interface RunningAgent {
  * called *because* something happened, it is called *after* something happened
  * and asks what is true now.
  */
-export function desiredPresence(work: ReadonlyMap<string, RunningAgent>): Map<string, string> {
-  const desired = new Map<string, string>();
+export function desiredPresence(work: ReadonlyMap<string, RunningAgent>): Map<string, DesiredPresence> {
+  const desired = new Map<string, DesiredPresence>();
   for (const [agent, state] of work) {
     if (!state.running || state.workspace === null) continue;
-    desired.set(agent, state.workspace);
+    desired.set(agent, { workspace: state.workspace, work: state.work ?? null });
   }
   return desired;
+}
+
+/**
+ * The roster's name for a unit: its kind, the file its event names, and when
+ * it started.
+ *
+ * The file is the id and never the path, because the path of a file in an
+ * agent's private folder is not every member's to read; each browser resolves
+ * the id against its own tree.
+ *
+ * @param startedAt the stamp of the unit's `start` event, the moment the
+ *   runner's own row counts from, so the two screens give one duration
+ */
+export function unitWork(kind: string, file: { id: string } | null, startedAt: Date): BotPresenceWork {
+  return { kind, fileId: file?.id ?? null, startedAt: startedAt.toISOString() };
 }
 
 /** The topics the ledger is currently in, which is what a reconnect must rejoin. */

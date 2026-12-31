@@ -79,7 +79,8 @@ import { dayLine, plainPresenter, shortClaim, type Presenter, type RunEvent } fr
 import { livePresenter } from "../run/screen.ts";
 import type { KillRequest, ResumeRequest, ViewRequest } from "../run/keys.ts";
 import { restoredRecent, resumableOutcome, type RecentRun } from "../run/view.ts";
-import { desiredPresence } from "../run/presence.ts";
+import { desiredPresence, unitWork } from "../run/presence.ts";
+import type { BotPresenceWork } from "@markdown-den/collab-core";
 import { presenceLink, silentLink, type AgentIdentity, type PresenceLink, type PresenceLinkOptions } from "../run/realtime.ts";
 import { socketUrl } from "../run/channel.ts";
 import { signalLink, silentSignals, type SignalLink, type SignalLinkOptions } from "../run/signals.ts";
@@ -416,6 +417,12 @@ interface AgentWork {
    * agent is not running is refused rather than acted on.
    */
   claim: string | null;
+  /**
+   * The unit being run, as the brain's roster names it, or null when nothing is.
+   * Stamped with the `start` event's own moment, so the app and this screen
+   * count one session's time from the same instant.
+   */
+  work: BotPresenceWork | null;
   queue: WorkUnit[];
 }
 
@@ -571,8 +578,13 @@ export async function runRun(deps: RunDeps, context: CommandContext): Promise<nu
   // originate is what the person asked for. `dayLine` holds the decision and is
   // pure; this holds only the stamp it last announced against.
   let announced: Date | null = null;
-  const say = (event: RunEvent) => {
-    const at = deps.now();
+  /**
+   * Hand one event to the presenter.
+   *
+   * @param at the event's moment, when the caller has already read the clock
+   *   for it, so a value it derived from that reading agrees with the screen
+   */
+  const say = (event: RunEvent, at: Date = deps.now()) => {
     const date = dayLine(announced, at);
     if (date !== null) {
       announced = at;
@@ -761,7 +773,7 @@ export async function runRun(deps: RunDeps, context: CommandContext): Promise<nu
   }
 
   const work = new Map<string, AgentWork>();
-  for (const agent of startup.asking) work.set(agent, { running: false, workspace: null, claim: null, queue: [] });
+  for (const agent of startup.asking) work.set(agent, { running: false, workspace: null, claim: null, work: null, queue: [] });
   /**
    * Tell the connection who should be present, read off the running flags.
    *
@@ -905,6 +917,10 @@ export async function runRun(deps: RunDeps, context: CommandContext): Promise<nu
     state.running = true;
     state.workspace = unit.instruction.workspace;
     state.claim = unit.instruction.claim;
+    // Read once, for both the roster and the screen: the row's *running* figure
+    // counts from the `start` event's moment, and the roster's from this.
+    const startAt = deps.now();
+    state.work = unitWork(unit.kind, unit.instruction.file, startAt);
     settlePresence();
     sessionsStarted += 1;
     say({
@@ -923,7 +939,7 @@ export async function runRun(deps: RunDeps, context: CommandContext): Promise<nu
       // rather than when it was claimed. Already in hand for the same reason the
       // path is: the claim answered with it and nothing read it.
       recordedAt: unit.at,
-    });
+    }, startAt);
 
     const startedAt = deps.now();
     // Every failure `oneSession` anticipates comes back as an outcome, so a throw
@@ -1108,6 +1124,7 @@ export async function runRun(deps: RunDeps, context: CommandContext): Promise<nu
 
     state.running = false;
     state.workspace = null;
+    state.work = null;
     state.claim = null;
     killed.delete(claim);
     settlePresence();

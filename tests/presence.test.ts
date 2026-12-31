@@ -25,11 +25,13 @@ import {
   type PresenceLedger,
 } from "../src/run/presence.ts";
 import { JOIN_TIMEOUT_MS, openWebSocket, presenceLink, type SocketFactory, type SocketHandlers } from "../src/run/realtime.ts";
-import { colorForBot } from "@markdown-den/collab-core";
+import { colorForBot, type BotPresenceWork } from "@markdown-den/collab-core";
 
 const BRAIN = "brain-1";
 const OTHER = "brain-2";
 const TOPIC = channels.workspacePresence(BRAIN);
+
+const wanted = (workspace: string, work: BotPresenceWork | null = null) => new Map([["dev-bot", { workspace, work }]]);
 
 interface FakeSocket {
   url: string;
@@ -194,7 +196,7 @@ describe("117-S1: a connection that cannot be made does not stop the run", () =>
     expect(states).toEqual(["unavailable"]);
     // Nothing throws, and asking for presence on a link with no socket is a
     // no-op rather than a failure.
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     handle.refresh("token-2");
     handle.close();
     expect(states).toEqual(["unavailable"]);
@@ -239,7 +241,7 @@ describe("117-S5, 117-S6, 117-S7: presence follows the stretch, not the unit", (
     let ledger: PresenceLedger = emptyLedger;
     const first = reconcile(ledger, desiredPresence(flags(true, BRAIN)), 0);
     ledger = first.ledger;
-    expect(first.actions).toEqual([{ kind: "join", agent: "dev-bot", workspace: BRAIN }]);
+    expect(first.actions).toEqual([{ kind: "join", agent: "dev-bot", workspace: BRAIN, work: null }]);
 
     // Unit one ends and unit two starts. The flag flips twice with nothing
     // awaited between, but the wall clock is free to tick — so the second
@@ -273,7 +275,7 @@ describe("117-S5, 117-S6, 117-S7: presence follows the stretch, not the unit", (
       ledger = ended.ledger;
       joins.push(...ended.actions);
     }
-    expect(joins).toEqual([{ kind: "join", agent: "dev-bot", workspace: BRAIN }]);
+    expect(joins).toEqual([{ kind: "join", agent: "dev-bot", workspace: BRAIN, work: null }]);
   });
 
   it("117-S7: the linger is a real window rather than a nominal one", () => {
@@ -307,13 +309,121 @@ describe("117-S5, 117-S6, 117-S7: presence follows the stretch, not the unit", (
     const moved = reconcile(ledger, desiredPresence(flags(true, OTHER)), 10);
     expect(moved.actions).toEqual([
       { kind: "leave", agent: "dev-bot", workspace: BRAIN },
-      { kind: "join", agent: "dev-bot", workspace: OTHER },
+      { kind: "join", agent: "dev-bot", workspace: OTHER, work: null },
     ]);
   });
 
   it("reads nothing off an agent that is running for no brain", () => {
     expect(desiredPresence(flags(true, null)).size).toBe(0);
     expect(desiredPresence(flags(false, BRAIN)).size).toBe(0);
+  });
+});
+
+describe("520-S6 to 520-S9: the roster entry follows the unit, inside one stretch", () => {
+  const UNIT_1: BotPresenceWork = { kind: "agent-mentioned", fileId: "f-1", startedAt: "2026-12-30T10:00:00.000Z" };
+  const UNIT_2: BotPresenceWork = { kind: "file-changed", fileId: "f-2", startedAt: "2026-12-30T10:05:00.000Z" };
+  const running = (workspace: string, work: BotPresenceWork) => new Map([["dev-bot", { running: true, workspace, work }]]);
+  const idle = new Map([["dev-bot", { running: false, workspace: null, work: null }]]);
+
+  it("520-S6: a unit starting inside the linger is one announce carrying its work, with no join or leave", () => {
+    let ledger = reconcile(emptyLedger, desiredPresence(running(BRAIN, UNIT_1)), 0).ledger;
+    ledger = reconcile(ledger, desiredPresence(idle), 1_000).ledger;
+    const second = reconcile(ledger, desiredPresence(running(BRAIN, UNIT_2)), 1_000 + PRESENCE_LINGER_MS - 1);
+    expect(second.actions).toEqual([{ kind: "announce", agent: "dev-bot", workspace: BRAIN, work: UNIT_2 }]);
+    // And the same unit read again says nothing more.
+    expect(reconcile(second.ledger, desiredPresence(running(BRAIN, UNIT_2)), 2_000 + PRESENCE_LINGER_MS).actions).toEqual([]);
+  });
+
+  // The commonest stretch is one agent woken twice by the same file, so the next
+  // unit can differ from the last in its start alone; each field is tried by itself.
+  it("520-S6: a unit that differs from the last in one field only is still announced", () => {
+    const alone: BotPresenceWork[] = [
+      { ...UNIT_1, startedAt: "2026-12-30T10:07:00.000Z" },
+      { ...UNIT_1, fileId: "f-9" },
+      { ...UNIT_1, fileId: null },
+      { ...UNIT_1, kind: "file-changed" },
+    ];
+    for (const next of alone) {
+      let ledger = reconcile(emptyLedger, desiredPresence(running(BRAIN, UNIT_1)), 0).ledger;
+      ledger = reconcile(ledger, desiredPresence(idle), 1_000).ledger;
+      expect(reconcile(ledger, desiredPresence(running(BRAIN, next)), 2_000).actions).toEqual([
+        { kind: "announce", agent: "dev-bot", workspace: BRAIN, work: next },
+      ]);
+    }
+  });
+
+  it("520-S7: a unit in another brain leaves the first and joins the second with its work", () => {
+    const ledger = reconcile(emptyLedger, desiredPresence(running(BRAIN, UNIT_1)), 0).ledger;
+    const moved = reconcile(ledger, desiredPresence(running(OTHER, UNIT_2)), 10);
+    expect(moved.actions).toEqual([
+      { kind: "leave", agent: "dev-bot", workspace: BRAIN },
+      { kind: "join", agent: "dev-bot", workspace: OTHER, work: UNIT_2 },
+    ]);
+  });
+
+  it("520-S8: a unit ending with nothing behind it announces nothing, and leaves after the linger", () => {
+    let ledger = reconcile(emptyLedger, desiredPresence(running(BRAIN, UNIT_1)), 0).ledger;
+    const ended = reconcile(ledger, desiredPresence(idle), 1_000);
+    expect(ended.actions).toEqual([]);
+    // The finished unit is still the one the entry names while it lingers.
+    expect(ended.ledger.get("dev-bot")?.work).toEqual(UNIT_1);
+    ledger = ended.ledger;
+    expect(reconcile(ledger, desiredPresence(idle), 1_000 + PRESENCE_LINGER_MS).actions).toEqual([
+      { kind: "leave", agent: "dev-bot", workspace: BRAIN },
+    ]);
+  });
+
+  it("520-S9: after an announce, a newcomer's sync request is answered with the new work", () => {
+    const { opened, factory } = fakeSockets();
+    const { handle } = link({}, factory);
+    opened[0].handlers.onOpen();
+    handle.want(wanted(BRAIN, UNIT_1));
+    replyToJoin(opened[0]);
+    handle.want(wanted(BRAIN, UNIT_2));
+    // The announce itself is one broadcast, and no second join went out.
+    expect(framesOf(opened[0]).filter((frame) => frame.event === "phx_join")).toHaveLength(1);
+    expect(broadcastsOf(opened[0]).map((sent) => (sent.payload as { work: unknown }).work)).toEqual([UNIT_1, UNIT_2]);
+    opened[0].handlers.onMessage(
+      encodeFrame({
+        topic: `realtime:${TOPIC}`,
+        event: "broadcast",
+        payload: { type: "broadcast", event: EVENTS.syncRequest, payload: {} },
+        ref: null,
+        join_ref: null,
+      }),
+    );
+    expect((broadcastsOf(opened[0]).at(-1)?.payload as { work: unknown }).work).toEqual(UNIT_2);
+    handle.close();
+  });
+
+  it("520-S9: a rejoin after the room is lost broadcasts the announced work, not the joining unit's", () => {
+    vi.useFakeTimers();
+    const { opened, factory } = fakeSockets();
+    const { handle } = link({}, factory);
+    opened[0].handlers.onOpen();
+    handle.want(wanted(BRAIN, UNIT_1));
+    replyToJoin(opened[0]);
+    handle.want(wanted(BRAIN, UNIT_2));
+    // The connection drops and comes back: the re-dial joins and broadcasts again.
+    opened[0].handlers.onClosed();
+    vi.advanceTimersByTime(BACKOFF_CEILING_MS + 1);
+    const again = opened.at(-1)!;
+    again.handlers.onOpen();
+    replyToJoin(again);
+    expect((broadcastsOf(again).at(-1)?.payload as { work: unknown }).work).toEqual(UNIT_2);
+    handle.close();
+  });
+
+  it("520-S9: a unit announced while the join is in flight is what the join broadcasts", () => {
+    const { opened, factory } = fakeSockets();
+    const { handle } = link({}, factory);
+    opened[0].handlers.onOpen();
+    handle.want(wanted(BRAIN, UNIT_1));
+    handle.want(wanted(BRAIN, UNIT_2));
+    expect(broadcastsOf(opened[0])).toEqual([]);
+    replyToJoin(opened[0]);
+    expect(broadcastsOf(opened[0]).map((sent) => (sent.payload as { work: unknown }).work)).toEqual([UNIT_2]);
+    handle.close();
   });
 });
 
@@ -339,7 +449,7 @@ describe("the link, joining and publishing", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
 
     const join = framesOf(opened[0]).find((frame) => frame.event === "phx_join");
     expect(join?.topic).toBe(`realtime:${TOPIC}`);
@@ -361,7 +471,7 @@ describe("the link, joining and publishing", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     replyToJoin(opened[0]);
     opened[0].handlers.onMessage(
       encodeFrame({
@@ -381,7 +491,7 @@ describe("the link, joining and publishing", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     replyToJoin(opened[0]);
     expect(broadcastsOf(opened[0])).toHaveLength(1);
 
@@ -399,7 +509,7 @@ describe("the link, joining and publishing", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     replyToJoin(opened[0]);
     handle.refresh("token-2");
     const sent = framesOf(opened[0]).find((frame) => frame.event === "access_token");
@@ -412,7 +522,7 @@ describe("the link, joining and publishing", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     replyToJoin(opened[0]);
     handle.want(new Map());
     expect(framesOf(opened[0]).some((frame) => frame.event === "phx_leave")).toBe(false);
@@ -429,7 +539,7 @@ describe("the link, joining and publishing", () => {
     const { states, handle } = link({}, factory);
     opened[0].handlers.onOpen();
     expect(states).toEqual(["connected"]);
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     replyToJoin(opened[0], "error");
     expect(states).toEqual(["connected", "unavailable"]);
     // And nothing was tracked or broadcast on a channel that refused us.
@@ -442,11 +552,11 @@ describe("the link, joining and publishing", () => {
     const { opened, factory } = fakeSockets();
     const { states, handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     replyToJoin(opened[0], "error");
     // A policy that changes is picked up by the next attempt rather than leaving
     // the runner permanently claiming presence is unavailable.
-    handle.want(new Map([["dev-bot", OTHER]]));
+    handle.want(wanted(OTHER));
     replyToJoin(opened[0], "ok");
     expect(states.at(-1)).toBe("connected");
     handle.close();
@@ -460,7 +570,7 @@ describe("the link, joining and publishing", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     replyToJoin(opened[0]);
     handle.close();
     expect(opened[0].closed).toBe(true);
@@ -494,8 +604,8 @@ describe("the link, joining and publishing", () => {
     for (const socket of opened) socket.handlers.onOpen();
     handle.want(
       new Map([
-        ["dev-bot", BRAIN],
-        ["critic", BRAIN],
+        ["dev-bot", { workspace: BRAIN, work: null }],
+        ["critic", { workspace: BRAIN, work: null }],
       ]),
     );
     // Two entries in one brain's roster, under two presence keys.
@@ -529,7 +639,7 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { states, handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     answerLastJoin(opened[0]);
     expect(states).toEqual(["connected"]);
 
@@ -557,7 +667,7 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     answerLastJoin(opened[0]);
     closeRoom(opened[0], "phx_error");
     vi.advanceTimersByTime(JOIN_TIMEOUT_MS - 1);
@@ -570,7 +680,7 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     answerLastJoin(opened[0]);
     opened[0].handlers.onMessage(
       JSON.stringify({ topic: `realtime:${channels.workspacePresence(OTHER)}`, event: "phx_close", ref: null, payload: {} }),
@@ -585,7 +695,7 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { states, handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     answerLastJoin(opened[0], "error");
     expect(states.at(-1)).toBe("unavailable");
 
@@ -610,7 +720,7 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { states, handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     answerLastJoin(opened[0]);
     closeRoom(opened[0]);
     vi.advanceTimersByTime(JOIN_TIMEOUT_MS - 1);
@@ -624,9 +734,9 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { states, handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     answerLastJoin(opened[0]);
-    handle.want(new Map([["dev-bot", OTHER]]));
+    handle.want(wanted(OTHER));
     answerLastJoin(opened[0], "error");
     expect(states.at(-1)).toBe("unavailable");
     handle.close();
@@ -637,7 +747,7 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     answerLastJoin(opened[0], "error");
     handle.refresh("token-2");
     const joins = joinsOf(opened[0]);
@@ -656,7 +766,7 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     closeRoom(opened[0]);
     handle.refresh("token-2");
     vi.advanceTimersByTime(JOIN_TIMEOUT_MS - 1);
@@ -671,7 +781,7 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     vi.advanceTimersByTime(JOIN_TIMEOUT_MS - 1);
     expect(joinsOf(opened[0])).toHaveLength(1);
     vi.advanceTimersByTime(1 + backoffDelay(1, 0));
@@ -689,7 +799,7 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { states, handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     vi.advanceTimersByTime(JOIN_TIMEOUT_MS);
     answerLastJoin(opened[0]);
     expect(framesOf(opened[0]).filter((frame) => frame.event === "presence")).toHaveLength(1);
@@ -706,10 +816,10 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     vi.advanceTimersByTime(JOIN_TIMEOUT_MS);
     answerLastJoin(opened[0]);
-    handle.want(new Map([["dev-bot", OTHER]]));
+    handle.want(wanted(OTHER));
     const leave = framesOf(opened[0]).find((frame) => frame.event === "phx_leave");
     expect(leave?.topic).toBe(`realtime:${TOPIC}`);
     handle.close();
@@ -720,8 +830,8 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
-    handle.want(new Map([["dev-bot", OTHER]]));
+    handle.want(wanted(BRAIN));
+    handle.want(wanted(OTHER));
     const frames = framesOf(opened[0]);
     const leave = frames.find((frame) => frame.event === "phx_leave");
     expect(leave?.topic).toBe(`realtime:${TOPIC}`);
@@ -734,9 +844,9 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     vi.advanceTimersByTime(JOIN_TIMEOUT_MS);
-    handle.want(new Map([["dev-bot", OTHER]]));
+    handle.want(wanted(OTHER));
     const leave = framesOf(opened[0]).find((frame) => frame.event === "phx_leave");
     expect(leave?.topic).toBe(`realtime:${TOPIC}`);
     expect(leave?.join_ref).toBe(joinsOf(opened[0])[0].ref);
@@ -748,11 +858,11 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     vi.advanceTimersByTime(JOIN_TIMEOUT_MS);
     // The lost join's verdict arrives after all, and it is a refusal.
     replyToJoin(opened[0], "error");
-    handle.want(new Map([["dev-bot", OTHER]]));
+    handle.want(wanted(OTHER));
     expect(framesOf(opened[0]).some((frame) => frame.event === "phx_leave")).toBe(false);
     handle.close();
   });
@@ -762,10 +872,10 @@ describe("the link, recovering a room it lost", () => {
     const { opened, factory } = fakeSockets();
     const { handle } = link({}, factory);
     opened[0].handlers.onOpen();
-    handle.want(new Map([["dev-bot", BRAIN]]));
+    handle.want(wanted(BRAIN));
     answerLastJoin(opened[0]);
     closeRoom(opened[0]);
-    handle.want(new Map([["dev-bot", OTHER]]));
+    handle.want(wanted(OTHER));
     expect(framesOf(opened[0]).some((frame) => frame.event === "phx_leave")).toBe(false);
     // Nor asked for again once the agent has moved on.
     vi.advanceTimersByTime(JOIN_TIMEOUT_MS - 1);

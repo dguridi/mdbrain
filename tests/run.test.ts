@@ -81,6 +81,8 @@ const cwd = process.platform === "win32" ? "C:\\work\\checkout" : "/work/checkou
 const captured = vi.hoisted(() => ({
   handler: null as ((request: import("../src/run/keys.ts").ViewRequest) => void) | null,
   events: [] as import("../src/run/present.ts").RunEvent[],
+  /** The moment each event was presented with, beside it in `events`. */
+  ats: [] as Date[],
   /** Each time the view gave the terminal up or took it back, in order. */
   terminal: [] as string[],
   /** Called when the view takes the terminal back, so a test can act just after. */
@@ -96,8 +98,9 @@ vi.mock("../src/run/screen.ts", async (importOriginal) => {
     livePresenter: (_out: unknown, _now: unknown, recent: readonly import("../src/run/view.ts").RecentRun[] = []) => {
       captured.initial = [...recent];
       return {
-        present(event: import("../src/run/present.ts").RunEvent) {
+        present(event: import("../src/run/present.ts").RunEvent, at: Date) {
           captured.events.push(event);
+          captured.ats.push(at);
         },
         listen(handler: (request: import("../src/run/keys.ts").ViewRequest) => void) {
           captured.handler = handler;
@@ -119,6 +122,7 @@ vi.mock("../src/run/screen.ts", async (importOriginal) => {
 beforeEach(() => {
   captured.handler = null;
   captured.events = [];
+  captured.ats = [];
   captured.terminal = [];
   captured.onResume = null;
   captured.initial = [];
@@ -871,7 +875,7 @@ async function drive(over: Partial<import("../src/commands/run.ts").RunDeps> = {
   const spawned: Array<{ command: string; args: string[]; env: Record<string, string> }> = [];
   // The presence connection, stood in: what it was asked to publish, the tokens
   // it was handed, and whether it was closed.
-  const wanted: Array<Map<string, string>> = [];
+  const wanted: Array<Map<string, import("../src/run/presence.ts").DesiredPresence>> = [];
   const refreshed: string[] = [];
   let closes = 0;
   let opened: import("../src/run/realtime.ts").PresenceLinkOptions | null = null;
@@ -1571,7 +1575,7 @@ describe("run: the command, driven end to end", () => {
     // the momentary empty one the linger is there to absorb.
     const naming = two.presence.wanted.filter((desired) => desired.size > 0);
     expect(naming.length).toBeGreaterThanOrEqual(2);
-    for (const desired of naming) expect(desired.get("dev-bot-mdden")).toBe("01-ideas");
+    for (const desired of naming) expect(desired.get("dev-bot-mdden")?.workspace).toBe("01-ideas");
     // And the last word is that nobody is running, so the linger can run out.
     expect(two.presence.wanted.at(-1)?.size).toBe(0);
   });
@@ -1580,7 +1584,27 @@ describe("run: the command, driven end to end", () => {
     const elsewhere = await drive({
       claim: async () => ({ work: [unit("dev-bot-mdden", "c1", 1, { workspace: "another-brain" })], refused: [] }),
     });
-    expect(elsewhere.presence.wanted.some((desired) => desired.get("dev-bot-mdden") === "another-brain")).toBe(true);
+    expect(elsewhere.presence.wanted.some((desired) => desired.get("dev-bot-mdden")?.workspace === "another-brain")).toBe(true);
+  });
+
+  it("520-S10: the unit's work names its kind, the file's id and the start event's own moment, and no path", async () => {
+    // A clock that ticks on every reading, so a stamp read anywhere but the
+    // start event's own moment would differ from it.
+    let tick = Date.UTC(2026, 8, 4, 12);
+    const ran = await drive({ isTTY: true, now: () => new Date((tick += 1_000)) });
+    const desired = ran.presence.wanted.find((wanted) => wanted.size > 0)?.get("dev-bot-mdden");
+    const start = captured.events.findIndex((event) => event.kind === "start");
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(desired?.work).toEqual({ kind: "file-arrived", fileId: "9f1e", startedAt: captured.ats[start].toISOString() });
+    expect(JSON.stringify(desired?.work)).not.toContain("01-ideas/37-a-doctor-command.md");
+  });
+
+  it("520-S10: a unit whose event names no file carries a null file id", async () => {
+    const ran = await drive({
+      claim: async () => ({ work: [{ ...unit(), kind: "schedule", instruction: { ...unit().instruction, file: null } }], refused: [] }),
+    });
+    const desired = ran.presence.wanted.find((wanted) => wanted.size > 0)?.get("dev-bot-mdden");
+    expect(desired?.work).toMatchObject({ kind: "schedule", fileId: null });
   });
 
   it("the connection is opened with this runner's own session and the agents it will ask for", async () => {
@@ -1837,7 +1861,8 @@ describe("run: the live view", () => {
 
     // Drawn rather than only held: the running row is the one that mounts the
     // spinner, so this is the only place anything renders one.
-    const drawn = render(liveView(running, frame())).lastFrame() ?? "";
+    // Joined, because the row now opens with how long it has run and Ink wraps it at the test terminal's width.
+    const drawn = (render(liveView(running, frame())).lastFrame() ?? "").split("\n").map((l) => l.replace(/^│/, "").trim()).join(" ");
     expect(drawn).toContain("dev-bot-mdden");
     expect(drawn).toContain("file-arrived #8412 · 01-ideas/37-a-doctor-command.md · markdown brain");
   });

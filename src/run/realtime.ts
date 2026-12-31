@@ -44,7 +44,15 @@ import {
   trackFrame,
   type ConnectionState,
 } from "./channel.ts";
-import { emptyLedger, presenceKeyFor, presencePayload, reconcile, type PresenceLedger } from "./presence.ts";
+import type { BotPresenceWork } from "@markdown-den/collab-core";
+import {
+  emptyLedger,
+  presenceKeyFor,
+  presencePayload,
+  reconcile,
+  type DesiredPresence,
+  type PresenceLedger,
+} from "./presence.ts";
 
 /**
  * How long a join may go unanswered before it is treated as refused.
@@ -155,9 +163,9 @@ export interface PresenceLink {
   /**
    * Publish presence for exactly these agents, in these brains.
    *
-   * @param desired agent name → brain id, recomputed from the running flags
+   * @param desired agent name → brain id and unit, recomputed from the running flags
    */
-  want(desired: ReadonlyMap<string, string>): void;
+  want(desired: ReadonlyMap<string, DesiredPresence>): void;
   /** Hand every joined topic a fresher token, which the runner has each poll. */
   refresh(accessToken: string): void;
   /** Close every socket. The run is over and nothing may outlive it. */
@@ -231,6 +239,12 @@ interface AgentSocket {
   joined: boolean;
   /** The payload to answer a joiner's sync-request with, once joined. */
   payload: unknown;
+  /**
+   * The unit the payload names. Held apart from the payload so a rejoin, which
+   * rebuilds the payload, carries the unit the last announce named rather than
+   * the one the stretch joined with.
+   */
+  work: BotPresenceWork | null;
   retryTimer: ReturnType<typeof setTimeout> | null;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
 }
@@ -321,7 +335,7 @@ export function presenceLink(options: PresenceLinkOptions): PresenceLink {
     if (identity === undefined) return;
     stopRejoin(socket);
     const key = presenceKeyFor(options.nonce, identity.userId);
-    socket.payload = presencePayload(key, identity.userId, identity.name);
+    socket.payload = presencePayload(key, identity.userId, identity.name, socket.work);
     socket.joinRef = nextRef();
     socket.joined = false;
     // Cleared on every attempt, so a policy that changes is picked up by the next
@@ -505,6 +519,7 @@ export function presenceLink(options: PresenceLinkOptions): PresenceLink {
       joinRef: null,
       joined: false,
       payload: null,
+      work: null,
       retryTimer: null,
       heartbeatTimer: null,
     };
@@ -514,7 +529,7 @@ export function presenceLink(options: PresenceLinkOptions): PresenceLink {
   sayState();
 
   /** Carry out one pass of the ledger, and arm the timer for the next linger. */
-  const settle = (desired: ReadonlyMap<string, string>) => {
+  const settle = (desired: ReadonlyMap<string, DesiredPresence>) => {
     if (closed) return;
     const now = options.now();
     const result = reconcile(ledger, desired, now);
@@ -544,6 +559,22 @@ export function presenceLink(options: PresenceLinkOptions): PresenceLink {
         sayState();
         continue;
       }
+      if (action.kind === "announce") {
+        // Same room, new unit. The stored payload is replaced, which is what the
+        // answer to a newcomer's sync request and the broadcast after a rejoin
+        // both send, and it is broadcast once now if the room is held. A join
+        // still in flight broadcasts the replaced payload when it is answered.
+        socket.work = action.work;
+        const identity = options.identities.get(action.agent);
+        if (identity !== undefined) {
+          socket.payload = presencePayload(presenceKeyFor(options.nonce, identity.userId), identity.userId, identity.name, action.work);
+        }
+        if (socket.joined && socket.topic !== null && socket.joinRef !== null) {
+          send(socket, broadcastFrame(socket.topic, EVENTS.activeFile, socket.payload, nextRef(), socket.joinRef));
+        }
+        continue;
+      }
+      socket.work = action.work;
       socket.topic = channels.workspacePresence(action.workspace);
       joinTopic(action.agent, socket);
     }
